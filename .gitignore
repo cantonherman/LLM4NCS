@@ -1,0 +1,12 @@
+# build artifacts
+*.so
+*.o
+benchmark_runner
+check_accuracy
+check_threads
+profile_tool
+test_deterministic
+test_ext_module
+verify
+# logs / bulky benchmark dumps
+*.log
