@@ -1,6 +1,7 @@
 {
     global:
         ncs_ldl_external_backsolve;
+        ncs_ldl_external_solve_refine;
     local:
         *;
 };
