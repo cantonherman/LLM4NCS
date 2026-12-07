@@ -15,3 +15,5 @@ verify
 
 # Raw runtime logs
 *.log
+benchmark_v4_suite
+logs/slurm_v4_*.log
