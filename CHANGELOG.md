@@ -1,3 +1,21 @@
+## [v5.0] - 2026-12-08
+
+### 鍙樻洿鏂囦欢娓呭崟锛堢浉瀵?v4.0锛?- `src/platform_arch.hpp`锛欳++17 鏃犻攣 `uint64_t` CAS 鏇夸唬 C++20 `std::atomic_ref`锛涘 NUMA 鏈湴鍖?`AffinityPolicy::Auto` 涓?`AffinityPolicy::Local`锛沗SpinBarrier` 鍏变韩璐熻浇璁╁嚭璋冧紭銆?- `src/simd_kernels.hpp`锛氬叏闈㈠崌绾?ARM64 `k_sve` 澶氬彸绔」锛?-row 脳 VL GEMM銆?-col GEMM^T銆?-col TRSM銆佹樉寮?SVE `diagInv`/`2x2`锛夊強 `k_sve`/`k_avx512`/`k_avx2` 256 琛?L1 椹荤暀 `tmp256` 4-col 澶栧惊鐜紙娑堥櫎瀹界瀵嗛潰鏉?L1 dTLB 鎶栧姩锛変笌 `kBlock=512` L1 鍒嗗潡锛沗k_avx512` 4-col TRSM 涓庢樉寮?AVX-512 `diagInv`/`2x2`銆?- `src/solve_plan.hpp`锛氬皢 `FactorPlan` 鎷嗗垎涓?`SymbolicPlan`锛堢函绗﹀彿鎸囩汗锛岄噸鍒嗚В 100% 鍛戒腑澶嶇敤锛変笌杞婚噺 `NumericAux`锛堜粎閲嶅缓 `swapOff`/`p2x2Off`锛屾秷闄?`permScale` 鎷疯礉锛夛紱澶ц妯?`inGatherIdx` 骞惰鏋勫缓锛涗慨澶?`bigNodes` 琛屽潡涓婂彇鏁寸┖杞?bug锛坄SplitBlockRange`锛夛紱鍚屽眰澶?`bigNodes` 鍓嶄唬骞惰 `L22` TRSV 涓庡洖浠ｅ垎缁勫苟琛岋紙鎬诲睆闅滄暟鐢?`2B` 闄嶈嚦 `2`锛夈€?- `src/ncs_ext_backsolve.cpp` & `src/exports.map`锛氱Щ闄ゅ `NcsLdlBackSolveContext::reserved[]` 鐨勫叏閮ㄨ鍐欙紙鍏煎 NCSolver 3.7.3 `hasMatrix` ABI锛夛紱绮剧畝瀵煎嚭琛ㄣ€?- `build.sh`锛氫弗鏍奸噰鐢?`-std=c++17 -Wall -Wextra -Werror` 鏋勫缓锛堟敮鎸?`OPT_LEVEL=O2|O3`銆乣NCS_ROOT` 鐜鍙橀噺锛岄浂纭紪鐮佽矾寰勶級銆?- `benchmark_v5_dual.cpp` & `run_v5_bench.py`锛氭柊澧炴棤纭紪鐮佽矾寰勭殑 CLI 鍙屽彛寰勶紙绋虫€?+ 閲嶅垎瑙ｉ娆℃眰瑙ｏ級娴嬭瘯濂椾欢锛屽吋瀹规爣鍑?`"name path"` 鐭╅樀娓呭崟鏍煎紡銆?- `mtx_reader.hpp`锛氫慨澶?`int r = 0, c = 0;` 鏈垵濮嬪寲鍛婅浠ラ€氳繃 `-Wall -Wextra -Werror`銆?
+### 缂栬瘧鍛戒护锛圕++17 闆跺憡璀﹀熀绾匡級
+```bash
+# 鏍稿績 .so锛?O2 鍐呴儴闆嗘垚鍩虹嚎 / -O3 鐢熶骇鏋勫缓鍧囬浂鍛婅閫氳繃锛?NCS_ROOT=/path/to/NCSolver OPT_LEVEL=O2 ./build.sh
+NCS_ROOT=/path/to/NCSolver OPT_LEVEL=O3 ./build.sh
+
+# 鍙屽彛寰勫熀鍑嗘祴璇曠▼搴?g++ -std=c++17 -O3 -Wall -Wextra -Werror -pthread -fopenmp \
+    -I/path/to/openmpi/include -I"${NCS_ROOT}/include" -I. benchmark_v5_dual.cpp \
+    -L"${NCS_ROOT}/lib" -L/path/to/openmpi/lib \
+    -Wl,-rpath,"${NCS_ROOT}/lib":/path/to/openmpi/lib \
+    -lNCSolver -lmpi -ldl -lz -o benchmark_v5_dual
+```
+
+### 鍏抽敭鎬ц兘楠岃瘉缁撴灉锛坢aster: AMD EPYC 9T24 32C/64T, GCC, -std=c++17 -O3, 杞昏浇鍏变韩鐜锛?- **16t, nRhs=1锛?4 鐭╅樀鍚?Cube_Coup_dt0锛?*锛氱ǔ鎬佸嚑浣曞钩鍧?**3.76x**锛?3 鐭╅樀 **3.89x**锛夛紝閲嶅垎瑙ｅ悗棣栨姹傝В鍑犱綍骞冲潎 **3.65x**锛?3 鐭╅樀 **3.76x**锛夛紝**閲嶅垎瑙ｉ娆℃眰瑙ｆ€ц兘淇濇寔鐜?96.7%**锛堣緝 v4.0 鍐呴儴娴嬭瘯鐨?81.8% 澶у箙鎻愬崌锛夈€?- **绾跨▼鎵╁睍鎬э紙6 鐭╅樀, nRhs=1锛?*锛?t 绋虫€?**3.65x** / 閲嶅垎瑙ｉ娆?**3.52x**锛?2t 绋虫€?**3.17x** / 閲嶅垎瑙ｉ娆?**3.22x**銆?- **澶氬彸绔」锛?6t, 6 鐭╅樀锛?*锛歚nRhs=4` 绋虫€?**5.51x** / 閲嶅垎瑙ｉ娆?**5.45x**锛沗nRhs=17` 绋虫€?**4.93x** / 閲嶅垎瑙ｉ娆?**4.93x**銆?- **纭畾鎬у苟琛岋紙16t, nRhs=1, det=1, 6 鐭╅樀锛?*锛?/6 浜岃繘鍒堕€愭瘮鐗逛竴鑷达紙`memcmp == 0`锛夛紝绋虫€?**3.44x** / 閲嶅垎瑙ｉ娆?**3.58x**銆?
+---
+
 # Changelog — NCS External LDL BackSolve & Iterative Refinement Module
 
 ## [v4.0] - 2026-12-07 (Merged from `feat/v4-portable-refine`)

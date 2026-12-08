@@ -106,23 +106,78 @@ struct AlignedBuffer {
 
 inline void AtomicSubDouble(double* ptr, double val) noexcept {
     if (val == 0.0) return;
-    std::atomic_ref<double> ref(*ptr);
-    ref.fetch_sub(val, std::memory_order_relaxed);
+    static_assert(sizeof(double) == sizeof(uint64_t), "double must be 64-bit");
+#if defined(__GNUC__) || defined(__clang__)
+    auto* uptr = reinterpret_cast<uint64_t*>(ptr);
+    uint64_t oldBits = __atomic_load_n(uptr, __ATOMIC_RELAXED);
+    for (;;) {
+        double oldVal;
+        std::memcpy(&oldVal, &oldBits, sizeof(double));
+        double newVal = oldVal - val;
+        uint64_t newBits;
+        std::memcpy(&newBits, &newVal, sizeof(double));
+        if (__atomic_compare_exchange_n(uptr, &oldBits, newBits, true,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+#else
+    auto* aptr = reinterpret_cast<std::atomic<uint64_t>*>(ptr);
+    uint64_t oldBits = aptr->load(std::memory_order_relaxed);
+    for (;;) {
+        double oldVal;
+        std::memcpy(&oldVal, &oldBits, sizeof(double));
+        double newVal = oldVal - val;
+        uint64_t newBits;
+        std::memcpy(&newBits, &newVal, sizeof(double));
+        if (aptr->compare_exchange_weak(oldBits, newBits, std::memory_order_relaxed)) {
+            break;
+        }
+    }
+#endif
 }
 
 inline void AtomicAddDouble(double* ptr, double val) noexcept {
     if (val == 0.0) return;
-    std::atomic_ref<double> ref(*ptr);
-    ref.fetch_add(val, std::memory_order_relaxed);
+    static_assert(sizeof(double) == sizeof(uint64_t), "double must be 64-bit");
+#if defined(__GNUC__) || defined(__clang__)
+    auto* uptr = reinterpret_cast<uint64_t*>(ptr);
+    uint64_t oldBits = __atomic_load_n(uptr, __ATOMIC_RELAXED);
+    for (;;) {
+        double oldVal;
+        std::memcpy(&oldVal, &oldBits, sizeof(double));
+        double newVal = oldVal + val;
+        uint64_t newBits;
+        std::memcpy(&newBits, &newVal, sizeof(double));
+        if (__atomic_compare_exchange_n(uptr, &oldBits, newBits, true,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+#else
+    auto* aptr = reinterpret_cast<std::atomic<uint64_t>*>(ptr);
+    uint64_t oldBits = aptr->load(std::memory_order_relaxed);
+    for (;;) {
+        double oldVal;
+        std::memcpy(&oldVal, &oldBits, sizeof(double));
+        double newVal = oldVal + val;
+        uint64_t newBits;
+        std::memcpy(&newBits, &newVal, sizeof(double));
+        if (aptr->compare_exchange_weak(oldBits, newBits, std::memory_order_relaxed)) {
+            break;
+        }
+    }
+#endif
 }
 
 // ============================================================================
 // Cross-Architecture CPU / Cache / NUMA Topology & Adaptive Affinity Policy
 // ============================================================================
 enum class AffinityPolicy {
-    Auto = 0, // Bind across L3/NUMA domains on multi-NUMA or partial-chip (T <= physCores/2); leave UMA high-T unconstrained
-    On   = 1, // Always spread round-robin across discovered L3/NUMA domains
-    Off  = 2  // Never call pthread_setaffinity_np
+    Auto  = 0, // NUMA-local on multi-NUMA when T fits in 1 NUMA; L3-spread on UMA partial-chip; unconstrained otherwise
+    On    = 1, // Always spread round-robin across discovered L3/NUMA domains
+    Off   = 2, // Never call pthread_setaffinity_np
+    Local = 3  // Always keep workers inside the caller's NUMA node
 };
 
 inline AffinityPolicy GetAffinityPolicy() noexcept {
@@ -131,8 +186,11 @@ inline AffinityPolicy GetAffinityPolicy() noexcept {
     if (env[0] == '0' || ((env[0] == 'o' || env[0] == 'O') && (env[1] == 'f' || env[1] == 'F'))) {
         return AffinityPolicy::Off;
     }
+    if (env[0] == 'l' || env[0] == 'L') {
+        return AffinityPolicy::Local;
+    }
     if (env[0] == '1' || ((env[0] == 'o' || env[0] == 'O') && (env[1] == 'n' || env[1] == 'N')) ||
-        env[0] == 'c' || env[0] == 'C' || env[0] == 'n' || env[0] == 'N') {
+        env[0] == 's' || env[0] == 'S' || env[0] == 'c' || env[0] == 'C' || env[0] == 'n' || env[0] == 'N') {
         return AffinityPolicy::On;
     }
     return AffinityPolicy::Auto;
@@ -141,9 +199,16 @@ inline AffinityPolicy GetAffinityPolicy() noexcept {
 struct CpuTopology {
 #if defined(__linux__)
     cpu_set_t baseAllowedMask{};
+    // Entries [0 .. nL3Domains - 1]: per-L3/NUMA domain masks
+    // Entries [nL3Domains .. nL3Domains + nNumaNodes - 1]: per-NUMA whole-node masks
     std::vector<cpu_set_t> domainMasks;
 #endif
+    int nL3Domains = 1;
     std::vector<int> domainPhysCount;
+    std::vector<int> domainNumaIdx;
+    std::vector<int> numaIds;
+    std::vector<int> numaPhysCount;
+    std::vector<int> cpuToNumaIdx;
     int totalAllowed = 1;
     int totalPhysCores = 1;
     int numNumaNodes = 1;
@@ -181,7 +246,7 @@ struct CpuTopology {
     }
 
     static int findCpuNumaNode(int cpu) noexcept {
-        for (int node = 0; node < 16; ++node) {
+        for (int node = 0; node < 32; ++node) {
             std::string p = "/sys/devices/system/node/node" + std::to_string(node) +
                             "/cpu" + std::to_string(cpu);
             FILE* fp = std::fopen((p + "/online").c_str(), "r");
@@ -189,13 +254,23 @@ struct CpuTopology {
                 std::fclose(fp);
                 return node;
             }
-            // Note: cpu0 often has no 'online' file on some kernels; check topology dir
             fp = std::fopen((p + "/topology/core_id").c_str(), "r");
             if (fp) {
                 std::fclose(fp);
                 return node;
             }
         }
+        return 0;
+    }
+
+    int callerNumaIdx() const noexcept {
+#if defined(__linux__)
+        int cpu = sched_getcpu();
+        if (cpu >= 0 && cpu < (int)cpuToNumaIdx.size()) {
+            int ni = cpuToNumaIdx[cpu];
+            if (ni >= 0 && ni < numNumaNodes) return ni;
+        }
+#endif
         return 0;
     }
 
@@ -216,9 +291,14 @@ struct CpuTopology {
             CPU_SET(0, &topo.baseAllowedMask);
             topo.domainMasks.push_back(topo.baseAllowedMask);
             topo.domainPhysCount.push_back(1);
+            topo.domainNumaIdx.push_back(0);
+            topo.numaIds.push_back(0);
+            topo.numaPhysCount.push_back(1);
+            topo.nL3Domains = 1;
             return topo;
         }
         topo.totalAllowed = (int)avail.size();
+        topo.cpuToNumaIdx.assign(CPU_SETSIZE, 0);
 
         int c0 = avail[0];
         std::string c0Base = "/sys/devices/system/cpu/cpu" + std::to_string(c0);
@@ -226,102 +306,190 @@ struct CpuTopology {
         topo.l3DomainBytes = parseCacheSizeFile(c0Base + "/cache/index3/size", topo.l3DomainBytes);
 
         std::vector<uint8_t> seenCore(CPU_SETSIZE, 0);
-        std::vector<uint8_t> seenNuma(64, 0);
-        // Domain key combines (numaNode << 16) | l3Id so multi-socket / Kunpeng multi-die + EPYC CCDs both partition cleanly!
-        std::vector<std::pair<int, int>> domAndCpu;
-        std::vector<std::pair<int, int>> domAndPhys;
+        struct CpuRec {
+            int domKey;
+            int numaId;
+            int cpu;
+            bool isPhys;
+        };
+        std::vector<CpuRec> recs;
+        recs.reserve(avail.size());
 
-        int numaCount = 0;
+        std::vector<int> rawNumas;
         for (int cpu : avail) {
             std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
             int firstSib = readFirstIntFile(base + "/topology/thread_siblings_list", cpu);
             int l3Id = readFirstIntFile(base + "/cache/index3/id", -1);
             int numaId = findCpuNumaNode(cpu);
-            if (numaId >= 0 && numaId < 64 && !seenNuma[numaId]) {
-                seenNuma[numaId] = 1;
-                ++numaCount;
-            }
-            int domKey = (l3Id >= 0) ? ((numaId << 16) | (l3Id & 0xFFFF)) : numaId;
-            domAndCpu.emplace_back(domKey, cpu);
+            rawNumas.push_back(numaId);
+            int domKey = (l3Id >= 0) ? ((numaId << 16) | (l3Id & 0xFFFF)) : (numaId << 16);
+            bool isPhys = false;
             if (firstSib >= 0 && firstSib < CPU_SETSIZE && !seenCore[firstSib]) {
                 seenCore[firstSib] = 1;
-                domAndPhys.emplace_back(domKey, firstSib);
+                isPhys = true;
+            }
+            recs.push_back({domKey, numaId, cpu, isPhys});
+        }
+
+        std::sort(rawNumas.begin(), rawNumas.end());
+        rawNumas.erase(std::unique(rawNumas.begin(), rawNumas.end()), rawNumas.end());
+        topo.numaIds = rawNumas;
+        topo.numNumaNodes = std::max(1, (int)topo.numaIds.size());
+        topo.numaPhysCount.assign(topo.numNumaNodes, 0);
+
+        auto findNumaIdx = [&](int nid) -> int {
+            for (int i = 0; i < (int)topo.numaIds.size(); ++i) {
+                if (topo.numaIds[i] == nid) return i;
+            }
+            return 0;
+        };
+
+        int physTotal = 0;
+        for (const auto& r : recs) {
+            int ni = findNumaIdx(r.numaId);
+            if (r.cpu >= 0 && r.cpu < CPU_SETSIZE) topo.cpuToNumaIdx[r.cpu] = ni;
+            if (r.isPhys) {
+                ++physTotal;
+                topo.numaPhysCount[ni]++;
             }
         }
-        topo.numNumaNodes = std::max(1, numaCount);
-        topo.totalPhysCores = std::max(1, (int)domAndPhys.size());
+        topo.totalPhysCores = std::max(1, physTotal);
 
-        std::sort(domAndCpu.begin(), domAndCpu.end());
         std::vector<int> uniqueDoms;
-        for (auto [dk, cpu] : domAndCpu) {
-            if (uniqueDoms.empty() || uniqueDoms.back() != dk) uniqueDoms.push_back(dk);
-        }
+        uniqueDoms.reserve(recs.size());
+        for (const auto& r : recs) uniqueDoms.push_back(r.domKey);
+        std::sort(uniqueDoms.begin(), uniqueDoms.end());
+        uniqueDoms.erase(std::unique(uniqueDoms.begin(), uniqueDoms.end()), uniqueDoms.end());
 
-        topo.domainMasks.resize(uniqueDoms.size());
-        topo.domainPhysCount.assign(uniqueDoms.size(), 0);
-        for (size_t idx = 0; idx < uniqueDoms.size(); ++idx) {
+        topo.nL3Domains = std::max(1, (int)uniqueDoms.size());
+        topo.domainMasks.resize((size_t)topo.nL3Domains + (size_t)topo.numNumaNodes);
+        topo.domainPhysCount.assign(topo.nL3Domains, 0);
+        topo.domainNumaIdx.assign(topo.nL3Domains, 0);
+
+        for (int idx = 0; idx < topo.nL3Domains; ++idx) {
             CPU_ZERO(&topo.domainMasks[idx]);
             int targetDom = uniqueDoms[idx];
-            for (auto [dk, cpu] : domAndCpu) {
-                if (dk == targetDom) CPU_SET(cpu, &topo.domainMasks[idx]);
+            int ni = 0;
+            for (const auto& r : recs) {
+                if (r.domKey == targetDom) {
+                    CPU_SET(r.cpu, &topo.domainMasks[idx]);
+                    ni = findNumaIdx(r.numaId);
+                    if (r.isPhys) topo.domainPhysCount[idx]++;
+                }
             }
-            for (auto [dk, pcpu] : domAndPhys) {
-                if (dk == targetDom) topo.domainPhysCount[idx]++;
-            }
+            topo.domainNumaIdx[idx] = ni;
             if (topo.domainPhysCount[idx] == 0) topo.domainPhysCount[idx] = 1;
+        }
+        // Whole-NUMA masks appended at [nL3Domains + ni]
+        for (int ni = 0; ni < topo.numNumaNodes; ++ni) {
+            CPU_ZERO(&topo.domainMasks[topo.nL3Domains + ni]);
+            for (const auto& r : recs) {
+                if (findNumaIdx(r.numaId) == ni) {
+                    CPU_SET(r.cpu, &topo.domainMasks[topo.nL3Domains + ni]);
+                }
+            }
+            if (topo.numaPhysCount[ni] == 0) topo.numaPhysCount[ni] = 1;
         }
 #else
         int hc = (int)std::thread::hardware_concurrency();
         topo.totalAllowed = std::max(1, hc);
         topo.totalPhysCores = topo.totalAllowed;
+        topo.nL3Domains = 1;
         topo.domainPhysCount.push_back(topo.totalPhysCores);
+        topo.domainNumaIdx.push_back(0);
+        topo.numaIds.push_back(0);
+        topo.numaPhysCount.push_back(topo.totalPhysCores);
 #endif
         return topo;
     }
 
     // Build per-thread domain assignment; -1 indicates unconstrained (restore baseAllowedMask).
+    // Indices [0 .. nL3Domains-1] select an L3 domain; [nL3Domains + ni] selects whole NUMA node ni.
     std::vector<int> buildDomainAssignment(int T) const {
         if (T <= 0) return {};
         const AffinityPolicy pol = GetAffinityPolicy();
-        const int nDom = (int)domainPhysCount.size();
-        if (pol == AffinityPolicy::Off || nDom <= 1) {
+        if (pol == AffinityPolicy::Off || (nL3Domains <= 1 && numNumaNodes <= 1)) {
             return std::vector<int>(T, -1);
         }
+
+        auto spreadOverDoms = [&](const std::vector<int>& domList) -> std::vector<int> {
+            std::vector<int> assign;
+            assign.reserve(T);
+            std::vector<int> used(domList.size(), 0);
+            for (int t = 0; t < T; ++t) {
+                int bestIdx = 0;
+                double bestRatio = 1e30;
+                for (size_t i = 0; i < domList.size(); ++i) {
+                    int d = domList[i];
+                    double ratio = (double)used[i] / (double)std::max(1, domainPhysCount[d]);
+                    if (ratio < bestRatio) {
+                        bestRatio = ratio;
+                        bestIdx = (int)i;
+                    }
+                }
+                assign.push_back(domList[bestIdx]);
+                used[bestIdx]++;
+            }
+            return assign;
+        };
+
+        if (pol == AffinityPolicy::Local) {
+            int ni = callerNumaIdx();
+            return std::vector<int>(T, nL3Domains + ni);
+        }
+
         if (pol == AffinityPolicy::Auto) {
             // Respect external taskset / Slurm CPU binding if already constrained to <= T logical CPUs
             if (totalAllowed <= T) {
                 return std::vector<int>(T, -1);
             }
-            // On single-NUMA UMA nodes when T > totalPhysCores / 2 (e.g. T=16, 32 on 32C EPYC),
-            // ablation showed leaving OS scheduling unconstrained across the full chip is 2%~4.5% faster.
-            // Retain domain spreading when multi-NUMA (e.g. Kunpeng 920 4-die / dual-socket) or partial-chip (e.g. T=8).
-            if (numNumaNodes <= 1 && T > totalPhysCores / 2) {
+            if (numNumaNodes > 1) {
+                // Multi-NUMA (e.g. 4-NUMA Kunpeng 920 or dual-socket EPYC):
+                // Keep all threads strictly inside the caller's NUMA node whenever T fits in one NUMA node,
+                // avoiding remote-DRAM bandwidth collapse and cross-socket spin-barrier stalls.
+                int ni = callerNumaIdx();
+                int localPhys = (ni >= 0 && ni < (int)numaPhysCount.size()) ? numaPhysCount[ni] : totalPhysCores;
+                if (T <= localPhys) {
+                    std::vector<int> localDoms;
+                    for (int d = 0; d < nL3Domains; ++d) {
+                        if (domainNumaIdx[d] == ni) localDoms.push_back(d);
+                    }
+                    if (localDoms.size() > 1 && T <= localPhys / 2) {
+                        return spreadOverDoms(localDoms);
+                    }
+                    return std::vector<int>(T, nL3Domains + ni);
+                }
+                // When T exceeds a single NUMA node, leave OS scheduling unconstrained across allowed CPUs.
+                return std::vector<int>(T, -1);
+            }
+            // Single-NUMA UMA:
+            // On high-thread full-chip runs (T > totalPhysCores / 2), leaving OS unconstrained is 2%~4.5% faster.
+            // On partial-chip runs (e.g. T=8 on 32C 4-CCD EPYC), spread across L3 domains for aggregate L3 bandwidth.
+            if (T > totalPhysCores / 2) {
                 return std::vector<int>(T, -1);
             }
         }
 
-        std::vector<int> assign;
-        assign.reserve(T);
-        std::vector<int> used(nDom, 0);
-        for (int t = 0; t < T; ++t) {
-            int bestD = 0;
-            double bestRatio = 1e30;
-            for (int d = 0; d < nDom; ++d) {
-                double ratio = (double)used[d] / (double)std::max(1, domainPhysCount[d]);
-                if (ratio < bestRatio) {
-                    bestRatio = ratio;
-                    bestD = d;
-                }
-            }
-            assign.push_back(bestD);
-            used[bestD]++;
-        }
-        return assign;
+        std::vector<int> allDoms(nL3Domains);
+        for (int d = 0; d < nL3Domains; ++d) allDoms[d] = d;
+        return spreadOverDoms(allDoms);
     }
 
-    // Adaptive per-thread topPriv capacity (doubles) scaled to L3 cache budget
+    // Adaptive per-thread topPriv capacity (doubles) scaled to active L3 cache budget
     size_t adaptiveTopBufCap(int T) const noexcept {
-        size_t totalL3 = l3DomainBytes * std::max<size_t>(1, domainPhysCount.size());
+        int activeDoms = nL3Domains;
+        if (numNumaNodes > 1) {
+            int ni = callerNumaIdx();
+            int localPhys = (ni >= 0 && ni < (int)numaPhysCount.size()) ? numaPhysCount[ni] : totalPhysCores;
+            if (T <= localPhys) {
+                int cnt = 0;
+                for (int d = 0; d < nL3Domains; ++d) {
+                    if (domainNumaIdx[d] == ni) ++cnt;
+                }
+                if (cnt > 0) activeDoms = cnt;
+            }
+        }
+        size_t totalL3 = l3DomainBytes * (size_t)std::max(1, activeDoms);
         size_t perThreadBytes = totalL3 / (size_t)std::max(1, 2 * T);
         size_t doubles = perThreadBytes / sizeof(double);
         return std::clamp<size_t>(doubles, 65536ULL, 262144ULL);
@@ -357,7 +525,7 @@ struct alignas(64) SpinBarrier {
         } else {
             int spins = 0;
             while (phase.load(std::memory_order_acquire) != nextPhase) {
-                if (++spins < 4096) {
+                if (++spins < 2048) {
                     CpuSpinPause();
                 } else {
                     std::this_thread::yield();
