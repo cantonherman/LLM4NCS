@@ -1,8 +1,12 @@
-# Build artifacts & test binaries
+# Build artifacts & compiled binaries
 *.so
 *.o
 *.a
+build/
+bench/benchmark_v5_dual
 benchmark_runner
+benchmark_v4_suite
+benchmark_v5_dual
 ablation_runner
 check_accuracy
 check_threads
@@ -13,7 +17,8 @@ test_v4_portable_refine
 test_arm64_kernels
 verify
 
-# Raw runtime logs
+# Runtime & Slurm logs
 *.log
-benchmark_v4_suite
-logs/slurm_v4_*.log
+logs/slurm_*.log
+__pycache__/
+*.pyc
