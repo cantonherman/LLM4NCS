@@ -44,9 +44,10 @@ Cross-architecture (`x86_64` AVX-512 / AVX2+FMA & `aarch64` SVE / NEON), C++17 z
 └── archive/                         # Legacy v3/v4 test & profiling scripts (retained for traceability)
 ```
 
-> **Internal Offline ZIP Integration**:
-> - To integrate `v5.0` into internal NCSolver, sync only the 3 core headers in `src/` (`platform_arch.hpp`, `simd_kernels.hpp`, `solve_plan.hpp`) and verify integrity against `releases/v5.0/RELEASE_MANIFEST.md` (SHA-256).
-> - Review exact line-by-line changes vs `v4.0` without GitHub access via `releases/v5.0/diff_from_v4.0.patch` and `releases/v5.0/REPORT.md`.
+> **Internal Offline ZIP Integration (No GitHub / `.git` Required)**:
+> - Check current package version: `cat VERSION`
+> - Sync the 3 core headers in `src/` (`platform_arch.hpp`, `simd_kernels.hpp`, `solve_plan.hpp`) and verify file integrity offline via `sha256sum -c releases/v5.0/SHA256SUMS`.
+> - Inspect full commit history, tags, and line-by-line changes offline via `releases/GIT_HISTORY.md`, `releases/v5.0/RELEASE_MANIFEST.md`, `releases/v5.0/diff_from_v4.0.patch`, and `releases/v5.0/REPORT.md`.
 
 ---
 

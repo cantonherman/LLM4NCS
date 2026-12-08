@@ -4,12 +4,12 @@
 
 ## 1. Version Identity
 - **Version**: `v5.0`
-- **Commit**: `2c99c2c1cadb9680ada094de7911e7271ae7aa7c` (`2c99c2c`)
+- **Commit**: `b8991198160e25abd5b0b61f4af963121ac70beb` (`b899119`)
 - **Branch**: `main`
 - **Previous Baseline**: `v4.0`
-- **Generated At**: 2026-12-08 11:00:14 UTC
+- **Generated At**: 2026-12-08 11:03:59 UTC
 
-## 2. Core Delivery Checksums (SHA-256)
+## 2. Core Delivery Checksums (`sha256sum -c releases/v5.0/SHA256SUMS`)
 ```text
 656bc0b9dcb650584d3f4693e27ae0db49a36da620a618937743777dcafdd463  src/platform_arch.hpp
 270b2e92fc0fb249f68156f022b114d95d73d1374d059dfe3215aae31ffffdf7  src/simd_kernels.hpp
@@ -19,7 +19,7 @@
 572a65b7f0e8179dc9129b0c98f182d9bd8fb4d2686cf2d635c17cc3cda7e047  build.sh
 ```
 
-## 3. Changed Files Summary (`v4.0..HEAD`)
+## 3. Changed Files Summary (`v4.0..v5.0`)
 ```text
  bench/benchmark_v5_dual.cpp | 359 +++++++++++++++++++
  bench/mtx_reader.hpp        | 191 ++++++++++
@@ -33,8 +33,18 @@
  9 files changed, 2208 insertions(+), 481 deletions(-)
 ```
 
-## 4. Commit History (`v4.0..HEAD`)
+## 4. Commit History (`v4.0..v5.0`)
 ```text
+b899119 2026-12-08 lx — docs(releases): add unified offline delivery bundles under releases/ with manifest and diff patch
+ README.md                                          |   60 +-
+ .../v3.1/REPORT.md                                 |    0
+ releases/v4.0/REPORT.md                            |  118 +
+ releases/v5.0/RELEASE_MANIFEST.md                  |   96 +
+ releases/v5.0/REPORT.md                            |   95 +
+ releases/v5.0/diff_from_v4.0.patch                 | 2926 ++++++++++++++++++++
+ scripts/make_release_bundle.sh                     |   76 +
+ 7 files changed, 3347 insertions(+), 24 deletions(-)
+
 2c99c2c 2026-12-08 lx — chore: reorganize repository layout, add README and fix v5.0 changelog/log formatting
  .gitignore                                         | 13 +++-
  CHANGELOG.md                                       | 58 +++++++++------
@@ -93,4 +103,4 @@ c1d8208 2026-12-08 lx — feat(v5.0): C++17 strictness, NUMA-local affinity, SVE
 ```
 
 ## 5. Offline Patch
-- Core code diff saved at: `releases/v5.0/diff_from_v4.0.patch`
+- Unified core diff saved at: `releases/v5.0/diff_from_v4.0.patch`

@@ -1,0 +1,136 @@
+# Offline Git History Snapshot
+
+> Auto-generated at 2026-12-08 11:03:59 UTC from branch `main` (`b899119`) so offline ZIP recipients can inspect full project history without `.git/`.
+
+## Version Tags
+```text
+v5.0 | becb565 | 2026-12-08 | v5.0: C++17 zero-warning contract, NUMA-local Auto affinity, SVE & dense-panel tiling, SymbolicPlan reuse, balanced bigNodes
+v4.0 | 008eab8 | 2026-12-07 | v4.0: Cross-architecture (x86_64 AVX512/AVX2 + ARM64 SVE/NEON + Scalar) adaptive solver & dual-channel iterative refinement
+v3.1-baseline | 5ea95d7 | 2026-12-05 | v3.1: external LDL backsolve module with deterministic parallel mode
+```
+
+## Full Commit Graph & File Stats
+```text
+* b899119 2026-12-08 lx (HEAD -> main, origin/main) — docs(releases): add unified offline delivery bundles under releases/ with manifest and diff patch| 
+|  README.md                                         |   60 +-
+|  .../v3.1/REPORT.md                                |    0
+|  releases/v4.0/REPORT.md                           |  118 +
+|  releases/v5.0/RELEASE_MANIFEST.md                 |   96 +
+|  releases/v5.0/REPORT.md                           |   95 +
+|  releases/v5.0/diff_from_v4.0.patch                | 2926 +++++++++++++++++++
+|  scripts/make_release_bundle.sh                    |   76 +
+|  7 files changed, 3347 insertions(+), 24 deletions(-)
+
+* 2c99c2c 2026-12-08 lx — chore: reorganize repository layout, add README and fix v5.0 changelog/log formatting| 
+|  .gitignore                                        | 13 +++-
+|  CHANGELOG.md                                      | 58 ++++++++------
+|  README.md                                         | 85 +++++++++++++++++++++
+|  .../benchmark_runner.cpp                          |  0
+|  .../benchmark_v4_suite.cpp                        |  0
+|  check_accuracy.cpp => archive/check_accuracy.cpp  |  0
+|  check_threads.cpp => archive/check_threads.cpp    |  0
+|  harness.cpp => archive/harness.cpp                |  0
+|  profile_tool.cpp => archive/profile_tool.cpp      |  0
+|  .../run_all_benchmarks.py                         |  0
+|  run_all_v3.py => archive/run_all_v3.py            |  0
+|  run_v4_bench.py => archive/run_v4_bench.py        |  0
+|  .../test_deterministic.cpp                        |  0
+|  .../test_ext_module.cpp                           |  0
+|  .../test_v4_portable_refine.cpp                   |  0
+|  .../benchmark_v5_dual.cpp                         |  0
+|  mtx_reader.hpp => bench/mtx_reader.hpp            |  0
+|  run_v5_bench.py => bench/run_v5_bench.py          |  0
+|  .../ACCEPTANCE_REPORT_v3.1.md                     |  0
+|  docs/EXPERIMENT_LOG.md                            | 68 ++++++++---------
+|  logs/{ => v3.1}/ablation_v3_1_worker01.csv        |  0
+|  .../v3.1/acceptance_table_30.csv                  |  0
+|  .../v3.1/results_30_worker01.csv                  |  0
+|  .../v3.1/results_multirhs_worker01.csv            |  0
+|  logs/{ => v4.0}/v4_isa_nrhs17_worker01.csv        |  0
+|  logs/{ => v4.0}/v4_isa_nrhs1_worker01.csv         |  0
+|  logs/{ => v4.0}/v4_refine_nrhs1_worker01.csv      |  0
+|  logs/{ => v4.0}/v4_refine_nrhs3_worker01.csv      |  0
+|  logs/v5.0/v5_core13_16t_r1.csv                    | 14 ----
+|  logs/v5.0/v5_core16_16t_r1.csv                    |  2 -
+|  30 files changed, 164 insertions(+), 76 deletions(-)
+
+*   a12db54 2026-12-08 lx (tag: v5.0) — Merge feat/v5-dense-numa-symcache: release v5.0
+|\  
+| * c1d8208 2026-12-08 lx (origin/feat/v5-dense-numa-symcache, feat/v5-dense-numa-symcache) — feat(v5.0): C++17 strictness, NUMA-local affinity, SVE/dense/multi-RHS kernels, symbolic cache split & bigNodes parallelism
+|/  |   
+|    CHANGELOG.md                    |  18 +
+|    benchmark_v5_dual.cpp           | 359 ++++++++++++++++
+|    build.sh                        |  15 +-
+|    docs/EXPERIMENT_LOG.md          |  16 +
+|    logs/v5.0/v5_core13_16t_r1.csv  |  14 +
+|    logs/v5.0/v5_core14_16t_r1.csv  |  15 +
+|    logs/v5.0/v5_core16_16t_r1.csv  |   2 +
+|    logs/v5.0/v5_fast6_16t_det1.csv |   7 +
+|    logs/v5.0/v5_fast6_16t_r17.csv  |   7 +
+|    logs/v5.0/v5_fast6_16t_r4.csv   |   7 +
+|    logs/v5.0/v5_fast6_32t_r1.csv   |   7 +
+|    logs/v5.0/v5_fast6_8t_r1.csv    |   7 +
+|    mtx_reader.hpp                  |   2 +-
+|    run_v5_bench.py                 | 107 +++++
+|    src/exports.map                 |   1 -
+|    src/ncs_ext_backsolve.cpp       |  66 +--
+|    src/platform_arch.hpp           | 292 ++++++++++---
+|    src/simd_kernels.hpp            | 826 +++++++++++++++++++++++++++++++----
+|    src/solve_plan.hpp              | 832 ++++++++++++++++++++++++------------
+|    19 files changed, 2118 insertions(+), 482 deletions(-)
+
+*   3b8c78e 2026-12-07 lx (tag: v4.0) — Merge branch 'feat/v4-portable-refine': v4.0 cross-arch portable SIMD/topology & iterative refinement
+|\  
+| * 8c36177 2026-12-07 lx (origin/feat/v4-portable-refine, feat/v4-portable-refine) — bench & docs(v4.0): archive worker01 multi-ISA and iterative refinement benchmarks and update logs| | 
+| |  .gitignore                        |   2 +
+| |  CHANGELOG.md                      |  44 ++-
+| |  benchmark_v4_suite.cpp            | 566 ++++++++++++++++++++++++++++++++++
+| |  docs/EXPERIMENT_LOG.md            |  36 +++
+| |  logs/v4_isa_nrhs17_worker01.csv   |  25 ++
+| |  logs/v4_isa_nrhs1_worker01.csv    |  31 ++
+| |  logs/v4_refine_nrhs1_worker01.csv |  37 +++
+| |  logs/v4_refine_nrhs3_worker01.csv |  22 ++
+| |  run_v4_bench.py                   |  82 +++++
+| |  9 files changed, 834 insertions(+), 11 deletions(-)
+
+| * e7858a2 2026-12-07 lx — feat(v4): cross-arch SIMD dispatch (AVX512/AVX2/SVE/NEON/Scalar), adaptive topology, and dual-channel iterative refinement| | 
+| |  build.sh                    |   24 +-
+| |  include/NcsLdlExtRefine.h   |  193 +++
+| |  src/exports.map             |    1 +
+| |  src/iter_refine.hpp         | 1075 +++++++++++++
+| |  src/ncs_ext_backsolve.cpp   | 2879 +--------------------------------
+| |  src/platform_arch.hpp       |  530 ++++++
+| |  src/simd_kernels.hpp        | 3361 +++++++++++++++++++++++++++++++++++++++
+| |  src/solve_plan.hpp          | 1538 ++++++++++++++++++
+| |  test_v4_portable_refine.cpp |  554 +++++++
+| |  9 files changed, 7340 insertions(+), 2815 deletions(-)
+
+| * 796d43f 2026-12-07 lx — docs: establish v4 branch, changelog, and ablation/refinement audit logs
+|/  |   
+|    .gitignore                      |   9 +-
+|    CHANGELOG.md                    |  17 +++
+|    docs/EXPERIMENT_LOG.md          |  23 +++
+|    logs/ablation_v3_1_worker01.csv | 297 ++++++++++++++++++++++++++++++++++++
+|    4 files changed, 344 insertions(+), 2 deletions(-)
+
+* 5ea95d7 2026-12-05 lx (tag: v3.1-baseline) — v3.1: external LDL backsolve module with deterministic parallel mode  
+   .gitignore                    |   12 +
+   ACCEPTANCE_REPORT.md          |  163 +++
+   acceptance_table_30.csv       |   86 ++
+   benchmark_runner.cpp          |  420 ++++++
+   build.sh                      |   14 +
+   check_accuracy.cpp            |  179 +++
+   check_threads.cpp             |   70 +
+   harness.cpp                   |  489 +++++++
+   mtx_reader.hpp                |  191 +++
+   profile_tool.cpp              |  171 +++
+   results_30_worker01.csv       |   86 ++
+   results_multirhs_worker01.csv |   31 +
+   run_all_benchmarks.py         |   33 +
+   run_all_v3.py                 |   49 +
+   src/exports.map               |    6 +
+   src/ncs_ext_backsolve.cpp     | 2858 +++++++++++++++++++++++++++++++++++++++
+   test_deterministic.cpp        |  252 ++++
+   test_ext_module.cpp           |  196 +++
+   18 files changed, 5306 insertions(+)
+```
