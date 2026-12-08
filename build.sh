@@ -2,18 +2,20 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-NCS_ROOT="${NCS_ROOT:-/home/lx/NCSolver.3.7.1.openmpi.linux.x86_64}"
+NCS_ROOT="${NCS_ROOT:-}"
+if [[ -z "${NCS_ROOT}" ]]; then
+    echo "[ERROR] Please set NCS_ROOT=/path/to/NCSolver.<version> before running build.sh" >&2
+    exit 1
+fi
 CXX="${CXX:-g++}"
+OPT_LEVEL="${OPT_LEVEL:-O3}"
 
 TARGET_TRIPLE="$("${CXX}" -dumpmachine 2>/dev/null || uname -m)"
 case "${TARGET_TRIPLE}" in
     x86_64*|amd64*)
-        # Portable x86-64 baseline; AVX2+FMA and AVX-512 micro-kernels are multi-versioned
-        # via target pragmas and dispatched dynamically at runtime.
         ARCH_FLAGS="-march=x86-64 -mtune=generic"
         ;;
     aarch64*|arm64*)
-        # Portable ARMv8-A baseline; ASIMD/NEON and SVE micro-kernels are dispatched dynamically.
         ARCH_FLAGS="-march=armv8-a"
         ;;
     *)
@@ -21,8 +23,9 @@ case "${TARGET_TRIPLE}" in
         ;;
 esac
 
+# Strict C++17 + zero-warning contract (-Wall -Wextra -Werror)
 # shellcheck disable=SC2086
-"${CXX}" -std=c++20 -O3 ${ARCH_FLAGS} ${EXTRA_CXXFLAGS:-} -pthread -fPIC -shared \
+"${CXX}" -std=c++17 "-${OPT_LEVEL}" -Wall -Wextra -Werror ${ARCH_FLAGS} ${EXTRA_CXXFLAGS:-} -pthread -fPIC -shared \
     -fvisibility=hidden \
     -Wl,--version-script="${SCRIPT_DIR}/src/exports.map" \
     -I"${SCRIPT_DIR}/include" \
@@ -30,5 +33,5 @@ esac
     "${SCRIPT_DIR}/src/ncs_ext_backsolve.cpp" \
     -o "${SCRIPT_DIR}/libncs_ext_backsolve.so"
 
-echo "[OK] Built ${SCRIPT_DIR}/libncs_ext_backsolve.so (target=${TARGET_TRIPLE}, arch_flags='${ARCH_FLAGS}')"
+echo "[OK] Built ${SCRIPT_DIR}/libncs_ext_backsolve.so (std=c++17, -${OPT_LEVEL}, target=${TARGET_TRIPLE}, arch_flags='${ARCH_FLAGS}')"
 nm -D --defined-only "${SCRIPT_DIR}/libncs_ext_backsolve.so"

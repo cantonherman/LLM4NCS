@@ -118,7 +118,7 @@ inline SymCsrMatrix ReadSymmetricMtxGzToUpperCsr(const std::string& path) {
     std::vector<long long> rowCounts(nrows + 1, 0);
 
     for (long long k = 0; k < nnz; ++k) {
-        int r, c;
+        int r = 0, c = 0;
         reader.readInt(r);
         reader.readInt(c);
         double v = 1.0;

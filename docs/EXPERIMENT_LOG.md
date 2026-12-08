@@ -57,3 +57,19 @@
   - `2395_cond-mat-2005` (`nPert = 2,394`): `NatIR = 94.6 ms` (false rollback on unscaled residual, stuck at `eta = 1.32e-03`) -> `ExtImp = 26.1 ms` (**3.62x**, 2 accepted steps, `eta = 1.64e-18` — **15 orders of magnitude more accurate**).
   - `2619_pa2010` (`nPert = 5,441`): `NatIR = 78.9 ms` -> `ExtImp = 14.2 ms` (**5.55x**, `eta = 4.79e-20`).
   - `2282_mouse_gene` (`nnz = 14.5M` dense): `NatIR = 1024.1 ms` -> `ExtImp = 318.4 ms` (**3.22x**, 2 steps).
+
+---
+
+## v5.0 鍐呴儴闆嗘垚濂戠害鍚堣銆佺瀵嗛潰鏉?SVE 寰唴鏍搞€佸 NUMA 浜插拰鎬т笌绗﹀彿缂撳瓨鎷嗗垎锛?026-12-08锛?
+### 1. 浼樺寲鐩爣涓庡绾︾孩绾?閽堝鍗庝负鍐呴儴 ARM64锛?60 鏍?/ 4-NUMA / `g++ 10.3.1 -std=c++17 -O2 -Wall -Wextra -Werror`锛変唬鐮佺骇闆嗘垚鍙嶉锛坄v4-浠ｇ爜闆嗘垚缁撴灉涓庡弽棣?md`锛変笌 NCSolver 3.7.3 ABI 婕旇繘锛屽畬鎴?5 椤规牳蹇冨崌绾э細
+1. **C++17 闆跺憡璀︿笌 3.7.3 ABI 鍚堣**锛氭浛鎹?`std::atomic_ref<double>` 涓?C++17 鏃犻攣 `uint64_t` CAS锛涙竻闄?`ctx->reserved[]` 鍏ㄩ儴璇诲啓锛涢€氳繃 `-std=c++17 -O2 -Wall -Wextra -Werror` 涓?`-O3` 闆跺憡璀﹂獙璇併€?2. **澶?NUMA 鏈湴鍖?`AffinityPolicy::Auto`**锛氬綋 `numNumaNodes > 1` 涓?`T <= localNumaPhysCores` 鏃讹紝涓ョ璺?NUMA 鏁ｅ垪锛屽叏閮ㄧ嚎绋嬮檺鍒跺湪璋冪敤鑰呮墍鍦?NUMA 鑺傜偣鍐咃紙鏀寔 `NCS_EXTERNAL_LDL_AFFINITY=auto|local|spread|on|off`锛夈€?3. **ARM64 `k_sve` 涓庡绋犲瘑闈㈡澘寰唴鏍稿崌绾?*锛氳ˉ榻?`k_sve` 8-row 脳 VL GEMM銆?-col GEMM^T銆?-col TRSM 涓庢樉寮?SVE `diagInv`/`2x2`锛涘湪 `k_sve`/`k_avx512`/`k_avx2` 涓紩鍏?256 琛?L1 椹荤暀 `tmp256` + 4-col 澶栧惊鐜紙娑堥櫎瀹界瀵嗛潰鏉?L1 dTLB 鎶栧姩锛夊強 `kBlock=512` L1 鍒嗗潡銆?4. **`SymbolicPlan` / `NumericAux` 缂撳瓨鎷嗗垎**锛氱鍙风粨鏋勭嫭绔嬬紦瀛橈紙璺?`Factorize()` 100% 澶嶇敤锛夛紝绉婚櫎 `permScale` 鎷疯礉锛屽ぇ瑙勬ā `inGatherIdx` 骞惰鏋勫缓銆?5. **椤跺眰 `bigNodes` 鍧囪　鍒嗛厤涓庡悓灞傚苟琛?*锛歚SplitBlockRange` 淇涓婂彇鏁村鑷寸殑绾跨▼绌鸿浆 bug锛涘悓灞傚 `bigNodes` 鍓嶄唬骞惰 `L22` TRSV銆佸洖浠ｆ寜鍥㈤槦骞惰锛堟€诲睆闅滄暟鐢?`2B` 闄嶈嚦 `2`锛夈€?
+### 2. 娴嬭瘯鐜涓庡綊妗ｆ棩蹇?- 鏈哄櫒锛歚master`锛圓MD EPYC 9T24 32C/64T, 1 NUMA, 4脳32 MiB L3, 250 GB RAM锛涘洜闃块噷浜戞寜閲忚绠楄妭鐐逛綑棰濆埌鏈?`InstanceExpired`锛屽湪杞昏浇鍏变韩 `load~2.2` 鐨?`master` 涓婂畬鎴愬弻鍙ｅ緞瀹炴祴锛夈€?- 缂栬瘧锛歚g++ -std=c++17 -O3 -Wall -Wextra -Werror -march=x86-64 -mtune=generic`锛堝悓姝ラ獙璇?`-O2` 闆跺憡璀︼級銆?- 鍘熷鏃ュ織锛歚logs/v5.0/v5_core14_16t_r1.csv`, `logs/v5.0/v5_fast6_8t_r1.csv`, `logs/v5.0/v5_fast6_32t_r1.csv`, `logs/v5.0/v5_fast6_16t_r4.csv`, `logs/v5.0/v5_fast6_16t_r17.csv`, `logs/v5.0/v5_fast6_16t_det1.csv`銆?
+### 3. 姹囨€荤粨鏋滐紙鍙屽彛寰勶細绋虫€?vs 閲嶅垎瑙ｅ悗棣栨姹傝В锛?| 娴嬭瘯鍦烘櫙 | 鐭╅樀鏁?| 绾跨▼ | nRhs | det | 绋虫€佸嚑浣曞钩鍧囧姞閫?| 閲嶅垎瑙ｉ娆″嚑浣曞钩鍧囧姞閫?| 棣栨/绋虫€佷繚鎸佺巼 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 鏍稿績闆嗭紙鍚?Cube_Coup_dt0锛?| 14 | 16 | 1 | 0 | **3.76x** | **3.65x** | **97.1%** |
+| 鏍稿績闆嗭紙13 鐭╅樀锛?| 13 | 16 | 1 | 0 | **3.89x** | **3.76x** | **96.7%** |
+| 鎵╁睍鎬э紙8t锛?| 6 | 8 | 1 | 0 | **3.65x** | **3.52x** | **96.4%** |
+| 鎵╁睍鎬э紙32t锛?| 6 | 32 | 1 | 0 | **3.17x** | **3.22x** | **101.6%** |
+| 澶氬彸绔」锛坣Rhs=4锛?| 6 | 16 | 4 | 0 | **5.51x** | **5.45x** | **98.9%** |
+| 澶氬彸绔」锛坣Rhs=17锛?| 6 | 16 | 17 | 0 | **4.93x** | **4.93x** | **100.0%** |
+| 纭畾鎬у苟琛岋紙浜岃繘鍒朵竴鑷?6/6锛?| 6 | 16 | 1 | 1 | **3.44x** | **3.58x** | **104.1%** |
