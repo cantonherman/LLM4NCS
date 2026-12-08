@@ -1,0 +1,2926 @@
+diff --git a/build.sh b/build.sh
+index aff5a7f..7ca40b4 100755
+--- a/build.sh
++++ b/build.sh
+@@ -2,18 +2,20 @@
+ set -euo pipefail
+ 
+ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+-NCS_ROOT="${NCS_ROOT:-/home/lx/NCSolver.3.7.1.openmpi.linux.x86_64}"
++NCS_ROOT="${NCS_ROOT:-}"
++if [[ -z "${NCS_ROOT}" ]]; then
++    echo "[ERROR] Please set NCS_ROOT=/path/to/NCSolver.<version> before running build.sh" >&2
++    exit 1
++fi
+ CXX="${CXX:-g++}"
++OPT_LEVEL="${OPT_LEVEL:-O3}"
+ 
+ TARGET_TRIPLE="$("${CXX}" -dumpmachine 2>/dev/null || uname -m)"
+ case "${TARGET_TRIPLE}" in
+     x86_64*|amd64*)
+-        # Portable x86-64 baseline; AVX2+FMA and AVX-512 micro-kernels are multi-versioned
+-        # via target pragmas and dispatched dynamically at runtime.
+         ARCH_FLAGS="-march=x86-64 -mtune=generic"
+         ;;
+     aarch64*|arm64*)
+-        # Portable ARMv8-A baseline; ASIMD/NEON and SVE micro-kernels are dispatched dynamically.
+         ARCH_FLAGS="-march=armv8-a"
+         ;;
+     *)
+@@ -21,8 +23,9 @@ case "${TARGET_TRIPLE}" in
+         ;;
+ esac
+ 
++# Strict C++17 + zero-warning contract (-Wall -Wextra -Werror)
+ # shellcheck disable=SC2086
+-"${CXX}" -std=c++20 -O3 ${ARCH_FLAGS} ${EXTRA_CXXFLAGS:-} -pthread -fPIC -shared \
++"${CXX}" -std=c++17 "-${OPT_LEVEL}" -Wall -Wextra -Werror ${ARCH_FLAGS} ${EXTRA_CXXFLAGS:-} -pthread -fPIC -shared \
+     -fvisibility=hidden \
+     -Wl,--version-script="${SCRIPT_DIR}/src/exports.map" \
+     -I"${SCRIPT_DIR}/include" \
+@@ -30,5 +33,5 @@ esac
+     "${SCRIPT_DIR}/src/ncs_ext_backsolve.cpp" \
+     -o "${SCRIPT_DIR}/libncs_ext_backsolve.so"
+ 
+-echo "[OK] Built ${SCRIPT_DIR}/libncs_ext_backsolve.so (target=${TARGET_TRIPLE}, arch_flags='${ARCH_FLAGS}')"
++echo "[OK] Built ${SCRIPT_DIR}/libncs_ext_backsolve.so (std=c++17, -${OPT_LEVEL}, target=${TARGET_TRIPLE}, arch_flags='${ARCH_FLAGS}')"
+ nm -D --defined-only "${SCRIPT_DIR}/libncs_ext_backsolve.so"
+diff --git a/src/exports.map b/src/exports.map
+index 665b035..c6287e9 100644
+--- a/src/exports.map
++++ b/src/exports.map
+@@ -1,7 +1,6 @@
+ {
+     global:
+         ncs_ldl_external_backsolve;
+-        ncs_ldl_external_solve_refine;
+     local:
+         *;
+ };
+diff --git a/src/ncs_ext_backsolve.cpp b/src/ncs_ext_backsolve.cpp
+index 64fc98b..7049fc6 100644
+--- a/src/ncs_ext_backsolve.cpp
++++ b/src/ncs_ext_backsolve.cpp
+@@ -2,16 +2,17 @@
+ #define _GNU_SOURCE
+ #endif
+ 
+-#include "NcsLdlExtRefine.h"
++#include "NcsLdlFactorExport.h"
+ #include "platform_arch.hpp"
+ #include "simd_kernels.hpp"
+ #include "solve_plan.hpp"
+-#include "iter_refine.hpp"
+ 
+-#include <algorithm>
+ #include <cstring>
+ #include <mutex>
+ 
++// Note: Per NCSolver 3.7.3+ ABI contract, NcsLdlBackSolveContext offset +4 is `hasMatrix`
++// (no longer `reserved[0]`). This entry point strictly reads only `ctx->numThreads` and
++// controls deterministic mode via `NCS_EXTERNAL_LDL_DETERMINISTIC=1`.
+ extern "C" __attribute__((visibility("default")))
+ int ncs_ldl_external_backsolve(const NcsLdlFactorData* factor, double* rhs, int nRhs,
+                                const NcsLdlBackSolveContext* ctx) {
+@@ -29,31 +30,6 @@ int ncs_ldl_external_backsolve(const NcsLdlFactorData* factor, double* rhs, int
+     if (factor->n < 0 || factor->nOld < factor->n || factor->nSup < 0) {
+         return NCS_LDL_RETCODE_INTERNAL_ERROR;
+     }
+-
+-    // Channel 1: If NcsLdlRefineContextExt is packed in ctx->reserved, run full Solve + Iterative Refinement
+-    const NcsLdlRefineContextExt* refExt = NcsLdlUnpackRefineContext(ctx);
+-    if (refExt != nullptr) {
+-        try {
+-            NcsLdlRefineOptions effOpts;
+-            if (refExt->options != nullptr) {
+-                effOpts = *(refExt->options);
+-            } else {
+-                NcsLdlRefineOptions_Init(&effOpts);
+-            }
+-            if (effOpts.numThreads <= 0 && ctx != nullptr && ctx->numThreads > 0) {
+-                effOpts.numThreads = ctx->numThreads;
+-            }
+-            if (effOpts.deterministic == 0 && ctx != nullptr && ctx->reserved[0] != 0) {
+-                effOpts.deterministic = ctx->reserved[0];
+-            }
+-            return ncs_ext::ExecuteSolveAndRefine(*factor, refExt->matrix, rhs, rhs, nRhs,
+-                                                  &effOpts, refExt->statsOut, refExt->perRhsStepsOut);
+-        } catch (...) {
+-            return NCS_LDL_RETCODE_INTERNAL_ERROR;
+-        }
+-    }
+-
+-    // Pure 7-step LDL^T BackSolve fast path
+     if (nRhs == 0) {
+         return NCS_LDL_RETCODE_SUCCESS;
+     }
+@@ -64,7 +40,7 @@ int ncs_ldl_external_backsolve(const NcsLdlFactorData* factor, double* rhs, int
+ 
+     int reqThreads = (ctx != nullptr && ctx->numThreads > 0) ? ctx->numThreads : ncs_ext::DefaultThreadCount();
+     if (reqThreads < 1) reqThreads = 1;
+-    const bool deterministic = (ctx != nullptr && ctx->reserved[0] != 0) || ncs_ext::EnvDeterministicEnabled();
++    const bool deterministic = ncs_ext::EnvDeterministicEnabled();
+ 
+     try {
+         const ncs_ext::SimdKernels& K = ncs_ext::GetSimdKernels();
+@@ -77,35 +53,3 @@ int ncs_ldl_external_backsolve(const NcsLdlFactorData* factor, double* rhs, int
+         return NCS_LDL_RETCODE_INTERNAL_ERROR;
+     }
+ }
+-
+-extern "C" __attribute__((visibility("default")))
+-int ncs_ldl_external_solve_refine(const NcsLdlFactorData* factor,
+-                                  const NcsLdlUpperCsrMatrix* matrix,
+-                                  const double* rhs,
+-                                  double* sol,
+-                                  int nRhs,
+-                                  const NcsLdlRefineOptions* opts,
+-                                  NcsLdlRefineStats* statsOut,
+-                                  int32_t* perRhsStepsOut) {
+-    if (factor == nullptr) {
+-        return NCS_LDL_RETCODE_INTERNAL_ERROR;
+-    }
+-    if (factor->magic != NCS_LDL_EXPORT_MAGIC ||
+-        factor->version != NCS_LDL_EXPORT_VERSION ||
+-        factor->scalarType != NCS_LDL_SCALAR_REAL_DOUBLE) {
+-        return NCS_LDL_RETCODE_NOT_IMPLEMENTED;
+-    }
+-    if (nRhs < 0 || (nRhs > 0 && (rhs == nullptr || sol == nullptr))) {
+-        return NCS_LDL_RETCODE_INTERNAL_ERROR;
+-    }
+-    if (factor->n < 0 || factor->nOld < factor->n || factor->nSup < 0) {
+-        return NCS_LDL_RETCODE_INTERNAL_ERROR;
+-    }
+-
+-    try {
+-        return ncs_ext::ExecuteSolveAndRefine(*factor, matrix, rhs, sol, nRhs,
+-                                              opts, statsOut, perRhsStepsOut);
+-    } catch (...) {
+-        return NCS_LDL_RETCODE_INTERNAL_ERROR;
+-    }
+-}
+diff --git a/src/platform_arch.hpp b/src/platform_arch.hpp
+index 1649410..5ea1af5 100644
+--- a/src/platform_arch.hpp
++++ b/src/platform_arch.hpp
+@@ -106,23 +106,78 @@ struct AlignedBuffer {
+ 
+ inline void AtomicSubDouble(double* ptr, double val) noexcept {
+     if (val == 0.0) return;
+-    std::atomic_ref<double> ref(*ptr);
+-    ref.fetch_sub(val, std::memory_order_relaxed);
++    static_assert(sizeof(double) == sizeof(uint64_t), "double must be 64-bit");
++#if defined(__GNUC__) || defined(__clang__)
++    auto* uptr = reinterpret_cast<uint64_t*>(ptr);
++    uint64_t oldBits = __atomic_load_n(uptr, __ATOMIC_RELAXED);
++    for (;;) {
++        double oldVal;
++        std::memcpy(&oldVal, &oldBits, sizeof(double));
++        double newVal = oldVal - val;
++        uint64_t newBits;
++        std::memcpy(&newBits, &newVal, sizeof(double));
++        if (__atomic_compare_exchange_n(uptr, &oldBits, newBits, true,
++                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++            break;
++        }
++    }
++#else
++    auto* aptr = reinterpret_cast<std::atomic<uint64_t>*>(ptr);
++    uint64_t oldBits = aptr->load(std::memory_order_relaxed);
++    for (;;) {
++        double oldVal;
++        std::memcpy(&oldVal, &oldBits, sizeof(double));
++        double newVal = oldVal - val;
++        uint64_t newBits;
++        std::memcpy(&newBits, &newVal, sizeof(double));
++        if (aptr->compare_exchange_weak(oldBits, newBits, std::memory_order_relaxed)) {
++            break;
++        }
++    }
++#endif
+ }
+ 
+ inline void AtomicAddDouble(double* ptr, double val) noexcept {
+     if (val == 0.0) return;
+-    std::atomic_ref<double> ref(*ptr);
+-    ref.fetch_add(val, std::memory_order_relaxed);
++    static_assert(sizeof(double) == sizeof(uint64_t), "double must be 64-bit");
++#if defined(__GNUC__) || defined(__clang__)
++    auto* uptr = reinterpret_cast<uint64_t*>(ptr);
++    uint64_t oldBits = __atomic_load_n(uptr, __ATOMIC_RELAXED);
++    for (;;) {
++        double oldVal;
++        std::memcpy(&oldVal, &oldBits, sizeof(double));
++        double newVal = oldVal + val;
++        uint64_t newBits;
++        std::memcpy(&newBits, &newVal, sizeof(double));
++        if (__atomic_compare_exchange_n(uptr, &oldBits, newBits, true,
++                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++            break;
++        }
++    }
++#else
++    auto* aptr = reinterpret_cast<std::atomic<uint64_t>*>(ptr);
++    uint64_t oldBits = aptr->load(std::memory_order_relaxed);
++    for (;;) {
++        double oldVal;
++        std::memcpy(&oldVal, &oldBits, sizeof(double));
++        double newVal = oldVal + val;
++        uint64_t newBits;
++        std::memcpy(&newBits, &newVal, sizeof(double));
++        if (aptr->compare_exchange_weak(oldBits, newBits, std::memory_order_relaxed)) {
++            break;
++        }
++    }
++#endif
+ }
+ 
+ // ============================================================================
+ // Cross-Architecture CPU / Cache / NUMA Topology & Adaptive Affinity Policy
+ // ============================================================================
+ enum class AffinityPolicy {
+-    Auto = 0, // Bind across L3/NUMA domains on multi-NUMA or partial-chip (T <= physCores/2); leave UMA high-T unconstrained
+-    On   = 1, // Always spread round-robin across discovered L3/NUMA domains
+-    Off  = 2  // Never call pthread_setaffinity_np
++    Auto  = 0, // NUMA-local on multi-NUMA when T fits in 1 NUMA; L3-spread on UMA partial-chip; unconstrained otherwise
++    On    = 1, // Always spread round-robin across discovered L3/NUMA domains
++    Off   = 2, // Never call pthread_setaffinity_np
++    Local = 3  // Always keep workers inside the caller's NUMA node
+ };
+ 
+ inline AffinityPolicy GetAffinityPolicy() noexcept {
+@@ -131,8 +186,11 @@ inline AffinityPolicy GetAffinityPolicy() noexcept {
+     if (env[0] == '0' || ((env[0] == 'o' || env[0] == 'O') && (env[1] == 'f' || env[1] == 'F'))) {
+         return AffinityPolicy::Off;
+     }
++    if (env[0] == 'l' || env[0] == 'L') {
++        return AffinityPolicy::Local;
++    }
+     if (env[0] == '1' || ((env[0] == 'o' || env[0] == 'O') && (env[1] == 'n' || env[1] == 'N')) ||
+-        env[0] == 'c' || env[0] == 'C' || env[0] == 'n' || env[0] == 'N') {
++        env[0] == 's' || env[0] == 'S' || env[0] == 'c' || env[0] == 'C' || env[0] == 'n' || env[0] == 'N') {
+         return AffinityPolicy::On;
+     }
+     return AffinityPolicy::Auto;
+@@ -141,9 +199,16 @@ inline AffinityPolicy GetAffinityPolicy() noexcept {
+ struct CpuTopology {
+ #if defined(__linux__)
+     cpu_set_t baseAllowedMask{};
++    // Entries [0 .. nL3Domains - 1]: per-L3/NUMA domain masks
++    // Entries [nL3Domains .. nL3Domains + nNumaNodes - 1]: per-NUMA whole-node masks
+     std::vector<cpu_set_t> domainMasks;
+ #endif
++    int nL3Domains = 1;
+     std::vector<int> domainPhysCount;
++    std::vector<int> domainNumaIdx;
++    std::vector<int> numaIds;
++    std::vector<int> numaPhysCount;
++    std::vector<int> cpuToNumaIdx;
+     int totalAllowed = 1;
+     int totalPhysCores = 1;
+     int numNumaNodes = 1;
+@@ -181,7 +246,7 @@ struct CpuTopology {
+     }
+ 
+     static int findCpuNumaNode(int cpu) noexcept {
+-        for (int node = 0; node < 16; ++node) {
++        for (int node = 0; node < 32; ++node) {
+             std::string p = "/sys/devices/system/node/node" + std::to_string(node) +
+                             "/cpu" + std::to_string(cpu);
+             FILE* fp = std::fopen((p + "/online").c_str(), "r");
+@@ -189,7 +254,6 @@ struct CpuTopology {
+                 std::fclose(fp);
+                 return node;
+             }
+-            // Note: cpu0 often has no 'online' file on some kernels; check topology dir
+             fp = std::fopen((p + "/topology/core_id").c_str(), "r");
+             if (fp) {
+                 std::fclose(fp);
+@@ -199,6 +263,17 @@ struct CpuTopology {
+         return 0;
+     }
+ 
++    int callerNumaIdx() const noexcept {
++#if defined(__linux__)
++        int cpu = sched_getcpu();
++        if (cpu >= 0 && cpu < (int)cpuToNumaIdx.size()) {
++            int ni = cpuToNumaIdx[cpu];
++            if (ni >= 0 && ni < numNumaNodes) return ni;
++        }
++#endif
++        return 0;
++    }
++
+     static CpuTopology discover() {
+         CpuTopology topo;
+ #if defined(__linux__)
+@@ -216,9 +291,14 @@ struct CpuTopology {
+             CPU_SET(0, &topo.baseAllowedMask);
+             topo.domainMasks.push_back(topo.baseAllowedMask);
+             topo.domainPhysCount.push_back(1);
++            topo.domainNumaIdx.push_back(0);
++            topo.numaIds.push_back(0);
++            topo.numaPhysCount.push_back(1);
++            topo.nL3Domains = 1;
+             return topo;
+         }
+         topo.totalAllowed = (int)avail.size();
++        topo.cpuToNumaIdx.assign(CPU_SETSIZE, 0);
+ 
+         int c0 = avail[0];
+         std::string c0Base = "/sys/devices/system/cpu/cpu" + std::to_string(c0);
+@@ -226,102 +306,190 @@ struct CpuTopology {
+         topo.l3DomainBytes = parseCacheSizeFile(c0Base + "/cache/index3/size", topo.l3DomainBytes);
+ 
+         std::vector<uint8_t> seenCore(CPU_SETSIZE, 0);
+-        std::vector<uint8_t> seenNuma(64, 0);
+-        // Domain key combines (numaNode << 16) | l3Id so multi-socket / Kunpeng multi-die + EPYC CCDs both partition cleanly!
+-        std::vector<std::pair<int, int>> domAndCpu;
+-        std::vector<std::pair<int, int>> domAndPhys;
++        struct CpuRec {
++            int domKey;
++            int numaId;
++            int cpu;
++            bool isPhys;
++        };
++        std::vector<CpuRec> recs;
++        recs.reserve(avail.size());
+ 
+-        int numaCount = 0;
++        std::vector<int> rawNumas;
+         for (int cpu : avail) {
+             std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+             int firstSib = readFirstIntFile(base + "/topology/thread_siblings_list", cpu);
+             int l3Id = readFirstIntFile(base + "/cache/index3/id", -1);
+             int numaId = findCpuNumaNode(cpu);
+-            if (numaId >= 0 && numaId < 64 && !seenNuma[numaId]) {
+-                seenNuma[numaId] = 1;
+-                ++numaCount;
+-            }
+-            int domKey = (l3Id >= 0) ? ((numaId << 16) | (l3Id & 0xFFFF)) : numaId;
+-            domAndCpu.emplace_back(domKey, cpu);
++            rawNumas.push_back(numaId);
++            int domKey = (l3Id >= 0) ? ((numaId << 16) | (l3Id & 0xFFFF)) : (numaId << 16);
++            bool isPhys = false;
+             if (firstSib >= 0 && firstSib < CPU_SETSIZE && !seenCore[firstSib]) {
+                 seenCore[firstSib] = 1;
+-                domAndPhys.emplace_back(domKey, firstSib);
++                isPhys = true;
+             }
++            recs.push_back({domKey, numaId, cpu, isPhys});
+         }
+-        topo.numNumaNodes = std::max(1, numaCount);
+-        topo.totalPhysCores = std::max(1, (int)domAndPhys.size());
+ 
+-        std::sort(domAndCpu.begin(), domAndCpu.end());
+-        std::vector<int> uniqueDoms;
+-        for (auto [dk, cpu] : domAndCpu) {
+-            if (uniqueDoms.empty() || uniqueDoms.back() != dk) uniqueDoms.push_back(dk);
++        std::sort(rawNumas.begin(), rawNumas.end());
++        rawNumas.erase(std::unique(rawNumas.begin(), rawNumas.end()), rawNumas.end());
++        topo.numaIds = rawNumas;
++        topo.numNumaNodes = std::max(1, (int)topo.numaIds.size());
++        topo.numaPhysCount.assign(topo.numNumaNodes, 0);
++
++        auto findNumaIdx = [&](int nid) -> int {
++            for (int i = 0; i < (int)topo.numaIds.size(); ++i) {
++                if (topo.numaIds[i] == nid) return i;
++            }
++            return 0;
++        };
++
++        int physTotal = 0;
++        for (const auto& r : recs) {
++            int ni = findNumaIdx(r.numaId);
++            if (r.cpu >= 0 && r.cpu < CPU_SETSIZE) topo.cpuToNumaIdx[r.cpu] = ni;
++            if (r.isPhys) {
++                ++physTotal;
++                topo.numaPhysCount[ni]++;
++            }
+         }
++        topo.totalPhysCores = std::max(1, physTotal);
+ 
+-        topo.domainMasks.resize(uniqueDoms.size());
+-        topo.domainPhysCount.assign(uniqueDoms.size(), 0);
+-        for (size_t idx = 0; idx < uniqueDoms.size(); ++idx) {
++        std::vector<int> uniqueDoms;
++        uniqueDoms.reserve(recs.size());
++        for (const auto& r : recs) uniqueDoms.push_back(r.domKey);
++        std::sort(uniqueDoms.begin(), uniqueDoms.end());
++        uniqueDoms.erase(std::unique(uniqueDoms.begin(), uniqueDoms.end()), uniqueDoms.end());
++
++        topo.nL3Domains = std::max(1, (int)uniqueDoms.size());
++        topo.domainMasks.resize((size_t)topo.nL3Domains + (size_t)topo.numNumaNodes);
++        topo.domainPhysCount.assign(topo.nL3Domains, 0);
++        topo.domainNumaIdx.assign(topo.nL3Domains, 0);
++
++        for (int idx = 0; idx < topo.nL3Domains; ++idx) {
+             CPU_ZERO(&topo.domainMasks[idx]);
+             int targetDom = uniqueDoms[idx];
+-            for (auto [dk, cpu] : domAndCpu) {
+-                if (dk == targetDom) CPU_SET(cpu, &topo.domainMasks[idx]);
+-            }
+-            for (auto [dk, pcpu] : domAndPhys) {
+-                if (dk == targetDom) topo.domainPhysCount[idx]++;
++            int ni = 0;
++            for (const auto& r : recs) {
++                if (r.domKey == targetDom) {
++                    CPU_SET(r.cpu, &topo.domainMasks[idx]);
++                    ni = findNumaIdx(r.numaId);
++                    if (r.isPhys) topo.domainPhysCount[idx]++;
++                }
+             }
++            topo.domainNumaIdx[idx] = ni;
+             if (topo.domainPhysCount[idx] == 0) topo.domainPhysCount[idx] = 1;
+         }
++        // Whole-NUMA masks appended at [nL3Domains + ni]
++        for (int ni = 0; ni < topo.numNumaNodes; ++ni) {
++            CPU_ZERO(&topo.domainMasks[topo.nL3Domains + ni]);
++            for (const auto& r : recs) {
++                if (findNumaIdx(r.numaId) == ni) {
++                    CPU_SET(r.cpu, &topo.domainMasks[topo.nL3Domains + ni]);
++                }
++            }
++            if (topo.numaPhysCount[ni] == 0) topo.numaPhysCount[ni] = 1;
++        }
+ #else
+         int hc = (int)std::thread::hardware_concurrency();
+         topo.totalAllowed = std::max(1, hc);
+         topo.totalPhysCores = topo.totalAllowed;
++        topo.nL3Domains = 1;
+         topo.domainPhysCount.push_back(topo.totalPhysCores);
++        topo.domainNumaIdx.push_back(0);
++        topo.numaIds.push_back(0);
++        topo.numaPhysCount.push_back(topo.totalPhysCores);
+ #endif
+         return topo;
+     }
+ 
+     // Build per-thread domain assignment; -1 indicates unconstrained (restore baseAllowedMask).
++    // Indices [0 .. nL3Domains-1] select an L3 domain; [nL3Domains + ni] selects whole NUMA node ni.
+     std::vector<int> buildDomainAssignment(int T) const {
+         if (T <= 0) return {};
+         const AffinityPolicy pol = GetAffinityPolicy();
+-        const int nDom = (int)domainPhysCount.size();
+-        if (pol == AffinityPolicy::Off || nDom <= 1) {
++        if (pol == AffinityPolicy::Off || (nL3Domains <= 1 && numNumaNodes <= 1)) {
+             return std::vector<int>(T, -1);
+         }
++
++        auto spreadOverDoms = [&](const std::vector<int>& domList) -> std::vector<int> {
++            std::vector<int> assign;
++            assign.reserve(T);
++            std::vector<int> used(domList.size(), 0);
++            for (int t = 0; t < T; ++t) {
++                int bestIdx = 0;
++                double bestRatio = 1e30;
++                for (size_t i = 0; i < domList.size(); ++i) {
++                    int d = domList[i];
++                    double ratio = (double)used[i] / (double)std::max(1, domainPhysCount[d]);
++                    if (ratio < bestRatio) {
++                        bestRatio = ratio;
++                        bestIdx = (int)i;
++                    }
++                }
++                assign.push_back(domList[bestIdx]);
++                used[bestIdx]++;
++            }
++            return assign;
++        };
++
++        if (pol == AffinityPolicy::Local) {
++            int ni = callerNumaIdx();
++            return std::vector<int>(T, nL3Domains + ni);
++        }
++
+         if (pol == AffinityPolicy::Auto) {
+             // Respect external taskset / Slurm CPU binding if already constrained to <= T logical CPUs
+             if (totalAllowed <= T) {
+                 return std::vector<int>(T, -1);
+             }
+-            // On single-NUMA UMA nodes when T > totalPhysCores / 2 (e.g. T=16, 32 on 32C EPYC),
+-            // ablation showed leaving OS scheduling unconstrained across the full chip is 2%~4.5% faster.
+-            // Retain domain spreading when multi-NUMA (e.g. Kunpeng 920 4-die / dual-socket) or partial-chip (e.g. T=8).
+-            if (numNumaNodes <= 1 && T > totalPhysCores / 2) {
++            if (numNumaNodes > 1) {
++                // Multi-NUMA (e.g. 4-NUMA Kunpeng 920 or dual-socket EPYC):
++                // Keep all threads strictly inside the caller's NUMA node whenever T fits in one NUMA node,
++                // avoiding remote-DRAM bandwidth collapse and cross-socket spin-barrier stalls.
++                int ni = callerNumaIdx();
++                int localPhys = (ni >= 0 && ni < (int)numaPhysCount.size()) ? numaPhysCount[ni] : totalPhysCores;
++                if (T <= localPhys) {
++                    std::vector<int> localDoms;
++                    for (int d = 0; d < nL3Domains; ++d) {
++                        if (domainNumaIdx[d] == ni) localDoms.push_back(d);
++                    }
++                    if (localDoms.size() > 1 && T <= localPhys / 2) {
++                        return spreadOverDoms(localDoms);
++                    }
++                    return std::vector<int>(T, nL3Domains + ni);
++                }
++                // When T exceeds a single NUMA node, leave OS scheduling unconstrained across allowed CPUs.
+                 return std::vector<int>(T, -1);
+             }
+-        }
+-
+-        std::vector<int> assign;
+-        assign.reserve(T);
+-        std::vector<int> used(nDom, 0);
+-        for (int t = 0; t < T; ++t) {
+-            int bestD = 0;
+-            double bestRatio = 1e30;
+-            for (int d = 0; d < nDom; ++d) {
+-                double ratio = (double)used[d] / (double)std::max(1, domainPhysCount[d]);
+-                if (ratio < bestRatio) {
+-                    bestRatio = ratio;
+-                    bestD = d;
+-                }
++            // Single-NUMA UMA:
++            // On high-thread full-chip runs (T > totalPhysCores / 2), leaving OS unconstrained is 2%~4.5% faster.
++            // On partial-chip runs (e.g. T=8 on 32C 4-CCD EPYC), spread across L3 domains for aggregate L3 bandwidth.
++            if (T > totalPhysCores / 2) {
++                return std::vector<int>(T, -1);
+             }
+-            assign.push_back(bestD);
+-            used[bestD]++;
+         }
+-        return assign;
++
++        std::vector<int> allDoms(nL3Domains);
++        for (int d = 0; d < nL3Domains; ++d) allDoms[d] = d;
++        return spreadOverDoms(allDoms);
+     }
+ 
+-    // Adaptive per-thread topPriv capacity (doubles) scaled to L3 cache budget
++    // Adaptive per-thread topPriv capacity (doubles) scaled to active L3 cache budget
+     size_t adaptiveTopBufCap(int T) const noexcept {
+-        size_t totalL3 = l3DomainBytes * std::max<size_t>(1, domainPhysCount.size());
++        int activeDoms = nL3Domains;
++        if (numNumaNodes > 1) {
++            int ni = callerNumaIdx();
++            int localPhys = (ni >= 0 && ni < (int)numaPhysCount.size()) ? numaPhysCount[ni] : totalPhysCores;
++            if (T <= localPhys) {
++                int cnt = 0;
++                for (int d = 0; d < nL3Domains; ++d) {
++                    if (domainNumaIdx[d] == ni) ++cnt;
++                }
++                if (cnt > 0) activeDoms = cnt;
++            }
++        }
++        size_t totalL3 = l3DomainBytes * (size_t)std::max(1, activeDoms);
+         size_t perThreadBytes = totalL3 / (size_t)std::max(1, 2 * T);
+         size_t doubles = perThreadBytes / sizeof(double);
+         return std::clamp<size_t>(doubles, 65536ULL, 262144ULL);
+@@ -357,7 +525,7 @@ struct alignas(64) SpinBarrier {
+         } else {
+             int spins = 0;
+             while (phase.load(std::memory_order_acquire) != nextPhase) {
+-                if (++spins < 4096) {
++                if (++spins < 2048) {
+                     CpuSpinPause();
+                 } else {
+                     std::this_thread::yield();
+diff --git a/src/simd_kernels.hpp b/src/simd_kernels.hpp
+index 1a6eb42..b0ee612 100644
+--- a/src/simd_kernels.hpp
++++ b/src/simd_kernels.hpp
+@@ -675,6 +675,126 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
+     }
+     alignas(64) double tmp[32];
+     int r0 = rBeg;
++    // L1-resident 256-row strip with 4-col outer sweep: eliminates L1 dTLB thrashing on wide dense panels
++    if (m >= 16 && (rEnd - r0) >= 256) {
++        alignas(64) double tmp256[256];
++        for (; r0 + 256 <= rEnd; r0 += 256) {
++            int col = 0;
++            for (; col + 4 <= m; col += 4) {
++                __m256d vx0 = _mm256_set1_pd(curX[col + 0]), vx1 = _mm256_set1_pd(curX[col + 1]);
++                __m256d vx2 = _mm256_set1_pd(curX[col + 2]), vx3 = _mm256_set1_pd(curX[col + 3]);
++                const double* p0 = panel + (size_t)col * lda + r0;
++                const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
++                if (col == 0) {
++                    for (int rr = 0; rr < 256; rr += 32) {
++                        __m256d a0 = _mm256_mul_pd(_mm256_loadu_pd(p0 + rr +  0), vx0);
++                        __m256d a1 = _mm256_mul_pd(_mm256_loadu_pd(p0 + rr +  4), vx0);
++                        __m256d a2 = _mm256_mul_pd(_mm256_loadu_pd(p0 + rr +  8), vx0);
++                        __m256d a3 = _mm256_mul_pd(_mm256_loadu_pd(p0 + rr + 12), vx0);
++                        __m256d a4 = _mm256_mul_pd(_mm256_loadu_pd(p0 + rr + 16), vx0);
++                        __m256d a5 = _mm256_mul_pd(_mm256_loadu_pd(p0 + rr + 20), vx0);
++                        __m256d a6 = _mm256_mul_pd(_mm256_loadu_pd(p0 + rr + 24), vx0);
++                        __m256d a7 = _mm256_mul_pd(_mm256_loadu_pd(p0 + rr + 28), vx0);
++
++                        a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + rr +  0), vx1, a0);
++                        a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + rr +  4), vx1, a1);
++                        a2 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + rr +  8), vx1, a2);
++                        a3 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + rr + 12), vx1, a3);
++                        a4 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + rr + 16), vx1, a4);
++                        a5 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + rr + 20), vx1, a5);
++                        a6 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + rr + 24), vx1, a6);
++                        a7 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + rr + 28), vx1, a7);
++
++                        a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + rr +  0), vx2, a0);
++                        a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + rr +  4), vx2, a1);
++                        a2 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + rr +  8), vx2, a2);
++                        a3 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + rr + 12), vx2, a3);
++                        a4 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + rr + 16), vx2, a4);
++                        a5 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + rr + 20), vx2, a5);
++                        a6 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + rr + 24), vx2, a6);
++                        a7 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + rr + 28), vx2, a7);
++
++                        a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + rr +  0), vx3, a0);
++                        a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + rr +  4), vx3, a1);
++                        a2 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + rr +  8), vx3, a2);
++                        a3 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + rr + 12), vx3, a3);
++                        a4 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + rr + 16), vx3, a4);
++                        a5 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + rr + 20), vx3, a5);
++                        a6 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + rr + 24), vx3, a6);
++                        a7 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + rr + 28), vx3, a7);
++
++                        _mm256_store_pd(tmp256 + rr +  0, a0); _mm256_store_pd(tmp256 + rr +  4, a1);
++                        _mm256_store_pd(tmp256 + rr +  8, a2); _mm256_store_pd(tmp256 + rr + 12, a3);
++                        _mm256_store_pd(tmp256 + rr + 16, a4); _mm256_store_pd(tmp256 + rr + 20, a5);
++                        _mm256_store_pd(tmp256 + rr + 24, a6); _mm256_store_pd(tmp256 + rr + 28, a7);
++                    }
++                } else {
++                    for (int rr = 0; rr < 256; rr += 32) {
++                        __m256d a0 = _mm256_load_pd(tmp256 + rr +  0), a1 = _mm256_load_pd(tmp256 + rr +  4);
++                        __m256d a2 = _mm256_load_pd(tmp256 + rr +  8), a3 = _mm256_load_pd(tmp256 + rr + 12);
++                        __m256d a4 = _mm256_load_pd(tmp256 + rr + 16), a5 = _mm256_load_pd(tmp256 + rr + 20);
++                        __m256d a6 = _mm256_load_pd(tmp256 + rr + 24), a7 = _mm256_load_pd(tmp256 + rr + 28);
++
++                        a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + rr +  0), vx0, a0);
++                        a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + rr +  4), vx0, a1);
++                        a2 = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + rr +  8), vx0, a2);
++                        a3 = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + rr + 12), vx0, a3);
++                        a4 = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + rr + 16), vx0, a4);
++                        a5 = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + rr + 20), vx0, a5);
++                        a6 = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + rr + 24), vx0, a6);
++                        a7 = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + rr + 28), vx0, a7);
++
++                        a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + rr +  0), vx1, a0);
++                        a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + rr +  4), vx1, a1);
++                        a2 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + rr +  8), vx1, a2);
++                        a3 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + rr + 12), vx1, a3);
++                        a4 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + rr + 16), vx1, a4);
++                        a5 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + rr + 20), vx1, a5);
++                        a6 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + rr + 24), vx1, a6);
++                        a7 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + rr + 28), vx1, a7);
++
++                        a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + rr +  0), vx2, a0);
++                        a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + rr +  4), vx2, a1);
++                        a2 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + rr +  8), vx2, a2);
++                        a3 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + rr + 12), vx2, a3);
++                        a4 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + rr + 16), vx2, a4);
++                        a5 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + rr + 20), vx2, a5);
++                        a6 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + rr + 24), vx2, a6);
++                        a7 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + rr + 28), vx2, a7);
++
++                        a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + rr +  0), vx3, a0);
++                        a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + rr +  4), vx3, a1);
++                        a2 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + rr +  8), vx3, a2);
++                        a3 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + rr + 12), vx3, a3);
++                        a4 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + rr + 16), vx3, a4);
++                        a5 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + rr + 20), vx3, a5);
++                        a6 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + rr + 24), vx3, a6);
++                        a7 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + rr + 28), vx3, a7);
++
++                        _mm256_store_pd(tmp256 + rr +  0, a0); _mm256_store_pd(tmp256 + rr +  4, a1);
++                        _mm256_store_pd(tmp256 + rr +  8, a2); _mm256_store_pd(tmp256 + rr + 12, a3);
++                        _mm256_store_pd(tmp256 + rr + 16, a4); _mm256_store_pd(tmp256 + rr + 20, a5);
++                        _mm256_store_pd(tmp256 + rr + 24, a6); _mm256_store_pd(tmp256 + rr + 28, a7);
++                    }
++                }
++            }
++            for (; col < m; ++col) {
++                __m256d vx0 = _mm256_set1_pd(curX[col]);
++                const double* p0 = panel + (size_t)col * lda + r0;
++                for (int rr = 0; rr < 256; rr += 32) {
++                    _mm256_store_pd(tmp256 + rr +  0, _mm256_fmadd_pd(_mm256_loadu_pd(p0 + rr +  0), vx0, _mm256_load_pd(tmp256 + rr +  0)));
++                    _mm256_store_pd(tmp256 + rr +  4, _mm256_fmadd_pd(_mm256_loadu_pd(p0 + rr +  4), vx0, _mm256_load_pd(tmp256 + rr +  4)));
++                    _mm256_store_pd(tmp256 + rr +  8, _mm256_fmadd_pd(_mm256_loadu_pd(p0 + rr +  8), vx0, _mm256_load_pd(tmp256 + rr +  8)));
++                    _mm256_store_pd(tmp256 + rr + 12, _mm256_fmadd_pd(_mm256_loadu_pd(p0 + rr + 12), vx0, _mm256_load_pd(tmp256 + rr + 12)));
++                    _mm256_store_pd(tmp256 + rr + 16, _mm256_fmadd_pd(_mm256_loadu_pd(p0 + rr + 16), vx0, _mm256_load_pd(tmp256 + rr + 16)));
++                    _mm256_store_pd(tmp256 + rr + 20, _mm256_fmadd_pd(_mm256_loadu_pd(p0 + rr + 20), vx0, _mm256_load_pd(tmp256 + rr + 20)));
++                    _mm256_store_pd(tmp256 + rr + 24, _mm256_fmadd_pd(_mm256_loadu_pd(p0 + rr + 24), vx0, _mm256_load_pd(tmp256 + rr + 24)));
++                    _mm256_store_pd(tmp256 + rr + 28, _mm256_fmadd_pd(_mm256_loadu_pd(p0 + rr + 28), vx0, _mm256_load_pd(tmp256 + rr + 28)));
++                }
++            }
++            ScatterTmpChunk1<Mode>(r0, 256, tmp256, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
++        }
++    }
+     // 32-row x 4-column register-blocked AVX2 kernel (8 accumulators + 4 broadcasts = 12 of 16 YMM regs)
+     for (; r0 + 32 <= rEnd; r0 += 32) {
+         __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
+@@ -1488,6 +1608,126 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
+     }
+     alignas(64) double tmp[64];
+     int r0 = rBeg;
++    // L1-resident 256-row strip with 4-col outer sweep: eliminates L1 dTLB thrashing on wide dense panels
++    if (m >= 16 && (rEnd - r0) >= 256) {
++        alignas(64) double tmp256[256];
++        for (; r0 + 256 <= rEnd; r0 += 256) {
++            int col = 0;
++            for (; col + 4 <= m; col += 4) {
++                __m512d vx0 = _mm512_set1_pd(curX[col + 0]), vx1 = _mm512_set1_pd(curX[col + 1]);
++                __m512d vx2 = _mm512_set1_pd(curX[col + 2]), vx3 = _mm512_set1_pd(curX[col + 3]);
++                const double* p0 = panel + (size_t)col * lda + r0;
++                const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
++                if (col == 0) {
++                    for (int rr = 0; rr < 256; rr += 64) {
++                        __m512d a0 = _mm512_mul_pd(_mm512_loadu_pd(p0 + rr +  0), vx0);
++                        __m512d a1 = _mm512_mul_pd(_mm512_loadu_pd(p0 + rr +  8), vx0);
++                        __m512d a2 = _mm512_mul_pd(_mm512_loadu_pd(p0 + rr + 16), vx0);
++                        __m512d a3 = _mm512_mul_pd(_mm512_loadu_pd(p0 + rr + 24), vx0);
++                        __m512d a4 = _mm512_mul_pd(_mm512_loadu_pd(p0 + rr + 32), vx0);
++                        __m512d a5 = _mm512_mul_pd(_mm512_loadu_pd(p0 + rr + 40), vx0);
++                        __m512d a6 = _mm512_mul_pd(_mm512_loadu_pd(p0 + rr + 48), vx0);
++                        __m512d a7 = _mm512_mul_pd(_mm512_loadu_pd(p0 + rr + 56), vx0);
++
++                        a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + rr +  0), vx1, a0);
++                        a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + rr +  8), vx1, a1);
++                        a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + rr + 16), vx1, a2);
++                        a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + rr + 24), vx1, a3);
++                        a4 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + rr + 32), vx1, a4);
++                        a5 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + rr + 40), vx1, a5);
++                        a6 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + rr + 48), vx1, a6);
++                        a7 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + rr + 56), vx1, a7);
++
++                        a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + rr +  0), vx2, a0);
++                        a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + rr +  8), vx2, a1);
++                        a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + rr + 16), vx2, a2);
++                        a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + rr + 24), vx2, a3);
++                        a4 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + rr + 32), vx2, a4);
++                        a5 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + rr + 40), vx2, a5);
++                        a6 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + rr + 48), vx2, a6);
++                        a7 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + rr + 56), vx2, a7);
++
++                        a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + rr +  0), vx3, a0);
++                        a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + rr +  8), vx3, a1);
++                        a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + rr + 16), vx3, a2);
++                        a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + rr + 24), vx3, a3);
++                        a4 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + rr + 32), vx3, a4);
++                        a5 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + rr + 40), vx3, a5);
++                        a6 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + rr + 48), vx3, a6);
++                        a7 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + rr + 56), vx3, a7);
++
++                        _mm512_store_pd(tmp256 + rr +  0, a0); _mm512_store_pd(tmp256 + rr +  8, a1);
++                        _mm512_store_pd(tmp256 + rr + 16, a2); _mm512_store_pd(tmp256 + rr + 24, a3);
++                        _mm512_store_pd(tmp256 + rr + 32, a4); _mm512_store_pd(tmp256 + rr + 40, a5);
++                        _mm512_store_pd(tmp256 + rr + 48, a6); _mm512_store_pd(tmp256 + rr + 56, a7);
++                    }
++                } else {
++                    for (int rr = 0; rr < 256; rr += 64) {
++                        __m512d a0 = _mm512_load_pd(tmp256 + rr +  0), a1 = _mm512_load_pd(tmp256 + rr +  8);
++                        __m512d a2 = _mm512_load_pd(tmp256 + rr + 16), a3 = _mm512_load_pd(tmp256 + rr + 24);
++                        __m512d a4 = _mm512_load_pd(tmp256 + rr + 32), a5 = _mm512_load_pd(tmp256 + rr + 40);
++                        __m512d a6 = _mm512_load_pd(tmp256 + rr + 48), a7 = _mm512_load_pd(tmp256 + rr + 56);
++
++                        a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + rr +  0), vx0, a0);
++                        a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + rr +  8), vx0, a1);
++                        a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + rr + 16), vx0, a2);
++                        a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + rr + 24), vx0, a3);
++                        a4 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + rr + 32), vx0, a4);
++                        a5 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + rr + 40), vx0, a5);
++                        a6 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + rr + 48), vx0, a6);
++                        a7 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + rr + 56), vx0, a7);
++
++                        a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + rr +  0), vx1, a0);
++                        a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + rr +  8), vx1, a1);
++                        a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + rr + 16), vx1, a2);
++                        a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + rr + 24), vx1, a3);
++                        a4 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + rr + 32), vx1, a4);
++                        a5 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + rr + 40), vx1, a5);
++                        a6 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + rr + 48), vx1, a6);
++                        a7 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + rr + 56), vx1, a7);
++
++                        a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + rr +  0), vx2, a0);
++                        a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + rr +  8), vx2, a1);
++                        a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + rr + 16), vx2, a2);
++                        a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + rr + 24), vx2, a3);
++                        a4 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + rr + 32), vx2, a4);
++                        a5 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + rr + 40), vx2, a5);
++                        a6 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + rr + 48), vx2, a6);
++                        a7 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + rr + 56), vx2, a7);
++
++                        a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + rr +  0), vx3, a0);
++                        a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + rr +  8), vx3, a1);
++                        a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + rr + 16), vx3, a2);
++                        a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + rr + 24), vx3, a3);
++                        a4 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + rr + 32), vx3, a4);
++                        a5 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + rr + 40), vx3, a5);
++                        a6 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + rr + 48), vx3, a6);
++                        a7 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + rr + 56), vx3, a7);
++
++                        _mm512_store_pd(tmp256 + rr +  0, a0); _mm512_store_pd(tmp256 + rr +  8, a1);
++                        _mm512_store_pd(tmp256 + rr + 16, a2); _mm512_store_pd(tmp256 + rr + 24, a3);
++                        _mm512_store_pd(tmp256 + rr + 32, a4); _mm512_store_pd(tmp256 + rr + 40, a5);
++                        _mm512_store_pd(tmp256 + rr + 48, a6); _mm512_store_pd(tmp256 + rr + 56, a7);
++                    }
++                }
++            }
++            for (; col < m; ++col) {
++                __m512d vx0 = _mm512_set1_pd(curX[col]);
++                const double* p0 = panel + (size_t)col * lda + r0;
++                for (int rr = 0; rr < 256; rr += 64) {
++                    _mm512_store_pd(tmp256 + rr +  0, _mm512_fmadd_pd(_mm512_loadu_pd(p0 + rr +  0), vx0, _mm512_load_pd(tmp256 + rr +  0)));
++                    _mm512_store_pd(tmp256 + rr +  8, _mm512_fmadd_pd(_mm512_loadu_pd(p0 + rr +  8), vx0, _mm512_load_pd(tmp256 + rr +  8)));
++                    _mm512_store_pd(tmp256 + rr + 16, _mm512_fmadd_pd(_mm512_loadu_pd(p0 + rr + 16), vx0, _mm512_load_pd(tmp256 + rr + 16)));
++                    _mm512_store_pd(tmp256 + rr + 24, _mm512_fmadd_pd(_mm512_loadu_pd(p0 + rr + 24), vx0, _mm512_load_pd(tmp256 + rr + 24)));
++                    _mm512_store_pd(tmp256 + rr + 32, _mm512_fmadd_pd(_mm512_loadu_pd(p0 + rr + 32), vx0, _mm512_load_pd(tmp256 + rr + 32)));
++                    _mm512_store_pd(tmp256 + rr + 40, _mm512_fmadd_pd(_mm512_loadu_pd(p0 + rr + 40), vx0, _mm512_load_pd(tmp256 + rr + 40)));
++                    _mm512_store_pd(tmp256 + rr + 48, _mm512_fmadd_pd(_mm512_loadu_pd(p0 + rr + 48), vx0, _mm512_load_pd(tmp256 + rr + 48)));
++                    _mm512_store_pd(tmp256 + rr + 56, _mm512_fmadd_pd(_mm512_loadu_pd(p0 + rr + 56), vx0, _mm512_load_pd(tmp256 + rr + 56)));
++                }
++            }
++            ScatterTmpChunk1<Mode>(r0, 256, tmp256, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
++        }
++    }
+     for (; r0 + 64 <= rEnd; r0 += 64) {
+         __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd();
+         __m512d a2 = _mm512_setzero_pd(), a3 = _mm512_setzero_pd();
+@@ -1826,7 +2066,39 @@ inline void ForwardDiagMulti(int bj, int m, int lda, int nRhs,
+         for (int c = 0; c < nRhs; ++c) std::swap(r1[c], r2[c]);
+     }
+     std::memcpy(w, curX, (size_t)m * nRhs * sizeof(double));
+-    for (int col = 0; col < m; ++col) {
++    int col = 0;
++    for (; col + 4 <= m; col += 4) {
++        const double* c0 = panel + (size_t)(col + 0) * lda;
++        const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
++        double* wc0 = w + (size_t)(col + 0) * nRhs;
++        double* wc1 = w + (size_t)(col + 1) * nRhs;
++        double* wc2 = w + (size_t)(col + 2) * nRhs;
++        double* wc3 = w + (size_t)(col + 3) * nRhs;
++        const __m512d vl10 = _mm512_set1_pd(c0[col + 1]);
++        const __m512d vl20 = _mm512_set1_pd(c0[col + 2]), vl21 = _mm512_set1_pd(c1[col + 2]);
++        const __m512d vl30 = _mm512_set1_pd(c0[col + 3]), vl31 = _mm512_set1_pd(c1[col + 3]), vl32 = _mm512_set1_pd(c2[col + 3]);
++        for (int c = 0; c < nRhs; c += 8) {
++            const int cRem = std::min(8, nRhs - c);
++            const __mmask8 mask = (cRem == 8) ? 0xFF : (__mmask8)((1u << cRem) - 1u);
++            __m512d vw0 = _mm512_maskz_loadu_pd(mask, wc0 + c);
++            __m512d vw1 = _mm512_fnmadd_pd(vl10, vw0, _mm512_maskz_loadu_pd(mask, wc1 + c));
++            __m512d vw2 = _mm512_fnmadd_pd(vl21, vw1, _mm512_fnmadd_pd(vl20, vw0, _mm512_maskz_loadu_pd(mask, wc2 + c)));
++            __m512d vw3 = _mm512_fnmadd_pd(vl32, vw2, _mm512_fnmadd_pd(vl31, vw1, _mm512_fnmadd_pd(vl30, vw0, _mm512_maskz_loadu_pd(mask, wc3 + c))));
++            _mm512_mask_storeu_pd(wc1 + c, mask, vw1);
++            _mm512_mask_storeu_pd(wc2 + c, mask, vw2);
++            _mm512_mask_storeu_pd(wc3 + c, mask, vw3);
++            for (int row = col + 4; row < m; ++row) {
++                double* wr = w + (size_t)row * nRhs + c;
++                __m512d vwr = _mm512_maskz_loadu_pd(mask, wr);
++                vwr = _mm512_fnmadd_pd(_mm512_set1_pd(c0[row]), vw0, vwr);
++                vwr = _mm512_fnmadd_pd(_mm512_set1_pd(c1[row]), vw1, vwr);
++                vwr = _mm512_fnmadd_pd(_mm512_set1_pd(c2[row]), vw2, vwr);
++                vwr = _mm512_fnmadd_pd(_mm512_set1_pd(c3[row]), vw3, vwr);
++                _mm512_mask_storeu_pd(wr, mask, vwr);
++            }
++        }
++    }
++    for (; col < m; ++col) {
+         const double* lCol = panel + (size_t)col * lda;
+         const double* wCol = w + (size_t)col * nRhs;
+         for (int row = col + 1; row < m; ++row) {
+@@ -1834,14 +2106,9 @@ inline void ForwardDiagMulti(int bj, int m, int lda, int nRhs,
+             if (lij == 0.0) continue;
+             double* wRow = w + (size_t)row * nRhs;
+             __m512d vl = _mm512_set1_pd(lij);
+-            int c = 0;
+-            for (; c + 8 <= nRhs; c += 8) {
+-                __m512d vw = _mm512_loadu_pd(wRow + c);
+-                vw = _mm512_fnmadd_pd(vl, _mm512_loadu_pd(wCol + c), vw);
+-                _mm512_storeu_pd(wRow + c, vw);
+-            }
+-            if (c < nRhs) {
+-                __mmask8 mask = (__mmask8)((1u << (nRhs - c)) - 1u);
++            for (int c = 0; c < nRhs; c += 8) {
++                const int cRem = std::min(8, nRhs - c);
++                const __mmask8 mask = (cRem == 8) ? 0xFF : (__mmask8)((1u << cRem) - 1u);
+                 __m512d vw = _mm512_maskz_loadu_pd(mask, wRow + c);
+                 vw = _mm512_fnmadd_pd(vl, _mm512_maskz_loadu_pd(mask, wCol + c), vw);
+                 _mm512_mask_storeu_pd(wRow + c, mask, vw);
+@@ -1849,21 +2116,27 @@ inline void ForwardDiagMulti(int bj, int m, int lda, int nRhs,
+         }
+     }
+     for (int i = 0; i < m; ++i) {
+-        const double di = f.diagInv[bj + i];
++        const __m512d vdi = _mm512_set1_pd(f.diagInv[bj + i]);
+         double* xi = curX + (size_t)i * nRhs;
+         const double* wi = w + (size_t)i * nRhs;
+-        for (int c = 0; c < nRhs; ++c) xi[c] = di * wi[c];
++        for (int c = 0; c < nRhs; c += 8) {
++            const int cRem = std::min(8, nRhs - c);
++            const __mmask8 mask = (cRem == 8) ? 0xFF : (__mmask8)((1u << cRem) - 1u);
++            _mm512_mask_storeu_pd(xi + c, mask, _mm512_mul_pd(vdi, _mm512_maskz_loadu_pd(mask, wi + c)));
++        }
+     }
+     for (int k = p2x2Beg; k < p2x2End; ++k) {
+         const int j2 = f.row2x2[k] - bj;
+-        const double q = f.q2x2[k];
++        const __m512d vq = _mm512_set1_pd(f.q2x2[k]);
+         double* x0 = curX + (size_t)j2 * nRhs;
+         double* x1 = curX + (size_t)(j2 + 1) * nRhs;
+         const double* w0 = w + (size_t)j2 * nRhs;
+         const double* w1 = w + (size_t)(j2 + 1) * nRhs;
+-        for (int c = 0; c < nRhs; ++c) {
+-            x0[c] += q * w1[c];
+-            x1[c] += q * w0[c];
++        for (int c = 0; c < nRhs; c += 8) {
++            const int cRem = std::min(8, nRhs - c);
++            const __mmask8 mask = (cRem == 8) ? 0xFF : (__mmask8)((1u << cRem) - 1u);
++            _mm512_mask_storeu_pd(x0 + c, mask, _mm512_fmadd_pd(vq, _mm512_maskz_loadu_pd(mask, w1 + c), _mm512_maskz_loadu_pd(mask, x0 + c)));
++            _mm512_mask_storeu_pd(x1 + c, mask, _mm512_fmadd_pd(vq, _mm512_maskz_loadu_pd(mask, w0 + c), _mm512_maskz_loadu_pd(mask, x1 + c)));
+         }
+     }
+ }
+@@ -2061,25 +2334,65 @@ inline void BackwardDiagMulti(int bj, int m, int lda, int nRhs, bool applyUpdate
+                               double* __restrict curX, const double* __restrict w) noexcept {
+     if (applyUpdate) {
+         for (int i = 0; i < m; ++i) {
+-            const double di = f.diagInv[bj + i];
++            const __m512d vdi = _mm512_set1_pd(f.diagInv[bj + i]);
+             double* xi = curX + (size_t)i * nRhs;
+             const double* wi = w + (size_t)i * nRhs;
+-            for (int c = 0; c < nRhs; ++c) xi[c] -= di * wi[c];
++            for (int c = 0; c < nRhs; c += 8) {
++                const int cRem = std::min(8, nRhs - c);
++                const __mmask8 mask = (cRem == 8) ? 0xFF : (__mmask8)((1u << cRem) - 1u);
++                _mm512_mask_storeu_pd(xi + c, mask, _mm512_fnmadd_pd(vdi, _mm512_maskz_loadu_pd(mask, wi + c), _mm512_maskz_loadu_pd(mask, xi + c)));
++            }
+         }
+         for (int k = p2x2Beg; k < p2x2End; ++k) {
+             const int j2 = f.row2x2[k] - bj;
+-            const double q = f.q2x2[k];
++            const __m512d vq = _mm512_set1_pd(f.q2x2[k]);
+             double* x0 = curX + (size_t)j2 * nRhs;
+             double* x1 = curX + (size_t)(j2 + 1) * nRhs;
+             const double* w0 = w + (size_t)j2 * nRhs;
+             const double* w1 = w + (size_t)(j2 + 1) * nRhs;
+-            for (int c = 0; c < nRhs; ++c) {
+-                x0[c] -= q * w1[c];
+-                x1[c] -= q * w0[c];
++            for (int c = 0; c < nRhs; c += 8) {
++                const int cRem = std::min(8, nRhs - c);
++                const __mmask8 mask = (cRem == 8) ? 0xFF : (__mmask8)((1u << cRem) - 1u);
++                _mm512_mask_storeu_pd(x0 + c, mask, _mm512_fnmadd_pd(vq, _mm512_maskz_loadu_pd(mask, w1 + c), _mm512_maskz_loadu_pd(mask, x0 + c)));
++                _mm512_mask_storeu_pd(x1 + c, mask, _mm512_fnmadd_pd(vq, _mm512_maskz_loadu_pd(mask, w0 + c), _mm512_maskz_loadu_pd(mask, x1 + c)));
+             }
+         }
+     }
+-    for (int col = m - 1; col >= 0; --col) {
++    int col = m - 1;
++    for (; col >= 3; col -= 4) {
++        const int c3i = col, c2i = col - 1, c1i = col - 2, c0i = col - 3;
++        const double* c0 = panel + (size_t)c0i * lda;
++        const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
++        double* x0 = curX + (size_t)c0i * nRhs;
++        double* x1 = curX + (size_t)c1i * nRhs;
++        double* x2 = curX + (size_t)c2i * nRhs;
++        double* x3 = curX + (size_t)c3i * nRhs;
++        const __m512d vl23 = _mm512_set1_pd(c2[c3i]);
++        const __m512d vl13 = _mm512_set1_pd(c1[c3i]), vl12 = _mm512_set1_pd(c1[c2i]);
++        const __m512d vl03 = _mm512_set1_pd(c0[c3i]), vl02 = _mm512_set1_pd(c0[c2i]), vl01 = _mm512_set1_pd(c0[c1i]);
++        for (int c = 0; c < nRhs; c += 8) {
++            const int cRem = std::min(8, nRhs - c);
++            const __mmask8 mask = (cRem == 8) ? 0xFF : (__mmask8)((1u << cRem) - 1u);
++            __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
++            __m512d s2 = _mm512_setzero_pd(), s3 = _mm512_setzero_pd();
++            for (int row = c3i + 1; row < m; ++row) {
++                __m512d vx = _mm512_maskz_loadu_pd(mask, curX + (size_t)row * nRhs + c);
++                s0 = _mm512_fmadd_pd(_mm512_set1_pd(c0[row]), vx, s0);
++                s1 = _mm512_fmadd_pd(_mm512_set1_pd(c1[row]), vx, s1);
++                s2 = _mm512_fmadd_pd(_mm512_set1_pd(c2[row]), vx, s2);
++                s3 = _mm512_fmadd_pd(_mm512_set1_pd(c3[row]), vx, s3);
++            }
++            __m512d vx3 = _mm512_sub_pd(_mm512_maskz_loadu_pd(mask, x3 + c), s3);
++            __m512d vx2 = _mm512_fnmadd_pd(vl23, vx3, _mm512_sub_pd(_mm512_maskz_loadu_pd(mask, x2 + c), s2));
++            __m512d vx1 = _mm512_fnmadd_pd(vl12, vx2, _mm512_fnmadd_pd(vl13, vx3, _mm512_sub_pd(_mm512_maskz_loadu_pd(mask, x1 + c), s1)));
++            __m512d vx0 = _mm512_fnmadd_pd(vl01, vx1, _mm512_fnmadd_pd(vl02, vx2, _mm512_fnmadd_pd(vl03, vx3, _mm512_sub_pd(_mm512_maskz_loadu_pd(mask, x0 + c), s0))));
++            _mm512_mask_storeu_pd(x3 + c, mask, vx3);
++            _mm512_mask_storeu_pd(x2 + c, mask, vx2);
++            _mm512_mask_storeu_pd(x1 + c, mask, vx1);
++            _mm512_mask_storeu_pd(x0 + c, mask, vx0);
++        }
++    }
++    for (; col >= 0; --col) {
+         const double* lCol = panel + (size_t)col * lda;
+         double* xCol = curX + (size_t)col * nRhs;
+         for (int row = col + 1; row < m; ++row) {
+@@ -2087,14 +2400,9 @@ inline void BackwardDiagMulti(int bj, int m, int lda, int nRhs, bool applyUpdate
+             if (lij == 0.0) continue;
+             const double* xRow = curX + (size_t)row * nRhs;
+             __m512d vl = _mm512_set1_pd(lij);
+-            int c = 0;
+-            for (; c + 8 <= nRhs; c += 8) {
+-                __m512d vx = _mm512_loadu_pd(xCol + c);
+-                vx = _mm512_fnmadd_pd(vl, _mm512_loadu_pd(xRow + c), vx);
+-                _mm512_storeu_pd(xCol + c, vx);
+-            }
+-            if (c < nRhs) {
+-                __mmask8 mask = (__mmask8)((1u << (nRhs - c)) - 1u);
++            for (int c = 0; c < nRhs; c += 8) {
++                const int cRem = std::min(8, nRhs - c);
++                const __mmask8 mask = (cRem == 8) ? 0xFF : (__mmask8)((1u << cRem) - 1u);
+                 __m512d vx = _mm512_maskz_loadu_pd(mask, xCol + c);
+                 vx = _mm512_fnmadd_pd(vl, _mm512_maskz_loadu_pd(mask, xRow + c), vx);
+                 _mm512_mask_storeu_pd(xCol + c, mask, vx);
+@@ -2897,11 +3205,103 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
+         return;
+     }
+     const int vl = (int)svcntd();
+-    const int blockRows = std::min(64, 4 * vl);
++    const int step4 = 4 * vl;
+     const svbool_t ptrue = svptrue_b64();
+-    alignas(64) double tmp[64];
+-
+     int r0 = rBeg;
++
++    // L1-resident 256-row strip with 4-column outer sweep:
++    // touches only 4 memory pages at a time (eliminates L1 dTLB thrashing on wide dense panels)
++    // and streams 2 KB sequentially per column while preserving exact column summation order.
++    if (m >= 16 && (rEnd - r0) >= 256 && step4 <= 256 && (256 % step4) == 0) {
++        alignas(64) double tmp256[256];
++        for (; r0 + 256 <= rEnd; r0 += 256) {
++            int col = 0;
++            for (; col + 4 <= m; col += 4) {
++                svfloat64_t vx0 = svdup_n_f64(curX[col + 0]), vx1 = svdup_n_f64(curX[col + 1]);
++                svfloat64_t vx2 = svdup_n_f64(curX[col + 2]), vx3 = svdup_n_f64(curX[col + 3]);
++                const double* p0 = panel + (size_t)col * lda + r0;
++                const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
++                if (col == 0) {
++                    for (int rr = 0; rr < 256; rr += step4) {
++                        svfloat64_t a0 = svmul_f64_x(ptrue, svld1_f64(ptrue, p0 + rr + 0 * vl), vx0);
++                        svfloat64_t a1 = svmul_f64_x(ptrue, svld1_f64(ptrue, p0 + rr + 1 * vl), vx0);
++                        svfloat64_t a2 = svmul_f64_x(ptrue, svld1_f64(ptrue, p0 + rr + 2 * vl), vx0);
++                        svfloat64_t a3 = svmul_f64_x(ptrue, svld1_f64(ptrue, p0 + rr + 3 * vl), vx0);
++
++                        a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p1 + rr + 0 * vl), vx1);
++                        a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p1 + rr + 1 * vl), vx1);
++                        a2 = svmla_f64_x(ptrue, a2, svld1_f64(ptrue, p1 + rr + 2 * vl), vx1);
++                        a3 = svmla_f64_x(ptrue, a3, svld1_f64(ptrue, p1 + rr + 3 * vl), vx1);
++
++                        a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p2 + rr + 0 * vl), vx2);
++                        a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p2 + rr + 1 * vl), vx2);
++                        a2 = svmla_f64_x(ptrue, a2, svld1_f64(ptrue, p2 + rr + 2 * vl), vx2);
++                        a3 = svmla_f64_x(ptrue, a3, svld1_f64(ptrue, p2 + rr + 3 * vl), vx2);
++
++                        a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p3 + rr + 0 * vl), vx3);
++                        a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p3 + rr + 1 * vl), vx3);
++                        a2 = svmla_f64_x(ptrue, a2, svld1_f64(ptrue, p3 + rr + 2 * vl), vx3);
++                        a3 = svmla_f64_x(ptrue, a3, svld1_f64(ptrue, p3 + rr + 3 * vl), vx3);
++
++                        svst1_f64(ptrue, tmp256 + rr + 0 * vl, a0);
++                        svst1_f64(ptrue, tmp256 + rr + 1 * vl, a1);
++                        svst1_f64(ptrue, tmp256 + rr + 2 * vl, a2);
++                        svst1_f64(ptrue, tmp256 + rr + 3 * vl, a3);
++                    }
++                } else {
++                    for (int rr = 0; rr < 256; rr += step4) {
++                        svfloat64_t a0 = svld1_f64(ptrue, tmp256 + rr + 0 * vl);
++                        svfloat64_t a1 = svld1_f64(ptrue, tmp256 + rr + 1 * vl);
++                        svfloat64_t a2 = svld1_f64(ptrue, tmp256 + rr + 2 * vl);
++                        svfloat64_t a3 = svld1_f64(ptrue, tmp256 + rr + 3 * vl);
++
++                        a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p0 + rr + 0 * vl), vx0);
++                        a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p0 + rr + 1 * vl), vx0);
++                        a2 = svmla_f64_x(ptrue, a2, svld1_f64(ptrue, p0 + rr + 2 * vl), vx0);
++                        a3 = svmla_f64_x(ptrue, a3, svld1_f64(ptrue, p0 + rr + 3 * vl), vx0);
++
++                        a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p1 + rr + 0 * vl), vx1);
++                        a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p1 + rr + 1 * vl), vx1);
++                        a2 = svmla_f64_x(ptrue, a2, svld1_f64(ptrue, p1 + rr + 2 * vl), vx1);
++                        a3 = svmla_f64_x(ptrue, a3, svld1_f64(ptrue, p1 + rr + 3 * vl), vx1);
++
++                        a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p2 + rr + 0 * vl), vx2);
++                        a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p2 + rr + 1 * vl), vx2);
++                        a2 = svmla_f64_x(ptrue, a2, svld1_f64(ptrue, p2 + rr + 2 * vl), vx2);
++                        a3 = svmla_f64_x(ptrue, a3, svld1_f64(ptrue, p2 + rr + 3 * vl), vx2);
++
++                        a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p3 + rr + 0 * vl), vx3);
++                        a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p3 + rr + 1 * vl), vx3);
++                        a2 = svmla_f64_x(ptrue, a2, svld1_f64(ptrue, p3 + rr + 2 * vl), vx3);
++                        a3 = svmla_f64_x(ptrue, a3, svld1_f64(ptrue, p3 + rr + 3 * vl), vx3);
++
++                        svst1_f64(ptrue, tmp256 + rr + 0 * vl, a0);
++                        svst1_f64(ptrue, tmp256 + rr + 1 * vl, a1);
++                        svst1_f64(ptrue, tmp256 + rr + 2 * vl, a2);
++                        svst1_f64(ptrue, tmp256 + rr + 3 * vl, a3);
++                    }
++                }
++            }
++            for (; col < m; ++col) {
++                svfloat64_t vx0 = svdup_n_f64(curX[col]);
++                const double* p0 = panel + (size_t)col * lda + r0;
++                for (int rr = 0; rr < 256; rr += step4) {
++                    svfloat64_t a0 = svmla_f64_x(ptrue, svld1_f64(ptrue, tmp256 + rr + 0 * vl), svld1_f64(ptrue, p0 + rr + 0 * vl), vx0);
++                    svfloat64_t a1 = svmla_f64_x(ptrue, svld1_f64(ptrue, tmp256 + rr + 1 * vl), svld1_f64(ptrue, p0 + rr + 1 * vl), vx0);
++                    svfloat64_t a2 = svmla_f64_x(ptrue, svld1_f64(ptrue, tmp256 + rr + 2 * vl), svld1_f64(ptrue, p0 + rr + 2 * vl), vx0);
++                    svfloat64_t a3 = svmla_f64_x(ptrue, svld1_f64(ptrue, tmp256 + rr + 3 * vl), svld1_f64(ptrue, p0 + rr + 3 * vl), vx0);
++                    svst1_f64(ptrue, tmp256 + rr + 0 * vl, a0);
++                    svst1_f64(ptrue, tmp256 + rr + 1 * vl, a1);
++                    svst1_f64(ptrue, tmp256 + rr + 2 * vl, a2);
++                    svst1_f64(ptrue, tmp256 + rr + 3 * vl, a3);
++                }
++            }
++            ScatterTmpChunk1<Mode>(r0, 256, tmp256, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
++        }
++    }
++
++    const int blockRows = std::min(64, step4);
++    alignas(64) double tmp[64];
+     for (; r0 + blockRows <= rEnd; r0 += blockRows) {
+         svfloat64_t a0 = svdup_n_f64(0.0), a1 = svdup_n_f64(0.0);
+         svfloat64_t a2 = svdup_n_f64(0.0), a3 = svdup_n_f64(0.0);
+@@ -2962,7 +3362,52 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
+     const int cnt = lda - m;
+     if (cnt <= 0) return;
+     const int vl = (int)svcntd();
+-    for (int k = 0; k < cnt; k += vl) {
++    const int step4 = 4 * vl;
++    const svbool_t ptrue = svptrue_b64();
++    int k = 0;
++    for (; k + step4 <= cnt; k += step4) {
++        svfloat64_t a0 = svdup_n_f64(0.0), a1 = svdup_n_f64(0.0);
++        svfloat64_t a2 = svdup_n_f64(0.0), a3 = svdup_n_f64(0.0);
++        int col = 0;
++        for (; col + 4 <= m; col += 4) {
++            svfloat64_t vx0 = svdup_n_f64(curX[col + 0]), vx1 = svdup_n_f64(curX[col + 1]);
++            svfloat64_t vx2 = svdup_n_f64(curX[col + 2]), vx3 = svdup_n_f64(curX[col + 3]);
++            const double* p0 = panel + (size_t)col * lda + m + k;
++            const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
++            a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p0 + 0 * vl), vx0);
++            a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p0 + 1 * vl), vx0);
++            a2 = svmla_f64_x(ptrue, a2, svld1_f64(ptrue, p0 + 2 * vl), vx0);
++            a3 = svmla_f64_x(ptrue, a3, svld1_f64(ptrue, p0 + 3 * vl), vx0);
++
++            a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p1 + 0 * vl), vx1);
++            a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p1 + 1 * vl), vx1);
++            a2 = svmla_f64_x(ptrue, a2, svld1_f64(ptrue, p1 + 2 * vl), vx1);
++            a3 = svmla_f64_x(ptrue, a3, svld1_f64(ptrue, p1 + 3 * vl), vx1);
++
++            a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p2 + 0 * vl), vx2);
++            a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p2 + 1 * vl), vx2);
++            a2 = svmla_f64_x(ptrue, a2, svld1_f64(ptrue, p2 + 2 * vl), vx2);
++            a3 = svmla_f64_x(ptrue, a3, svld1_f64(ptrue, p2 + 3 * vl), vx2);
++
++            a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p3 + 0 * vl), vx3);
++            a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p3 + 1 * vl), vx3);
++            a2 = svmla_f64_x(ptrue, a2, svld1_f64(ptrue, p3 + 2 * vl), vx3);
++            a3 = svmla_f64_x(ptrue, a3, svld1_f64(ptrue, p3 + 3 * vl), vx3);
++        }
++        for (; col < m; ++col) {
++            svfloat64_t vx0 = svdup_n_f64(curX[col]);
++            const double* p0 = panel + (size_t)col * lda + m + k;
++            a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p0 + 0 * vl), vx0);
++            a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p0 + 1 * vl), vx0);
++            a2 = svmla_f64_x(ptrue, a2, svld1_f64(ptrue, p0 + 2 * vl), vx0);
++            a3 = svmla_f64_x(ptrue, a3, svld1_f64(ptrue, p0 + 3 * vl), vx0);
++        }
++        svst1_f64(ptrue, outBuf + k + 0 * vl, a0);
++        svst1_f64(ptrue, outBuf + k + 1 * vl, a1);
++        svst1_f64(ptrue, outBuf + k + 2 * vl, a2);
++        svst1_f64(ptrue, outBuf + k + 3 * vl, a3);
++    }
++    for (; k < cnt; k += vl) {
+         svbool_t pg = svwhilelt_b64(k, cnt);
+         svfloat64_t a0 = svdup_n_f64(0.0);
+         for (int col = 0; col < m; ++col) {
+@@ -2993,33 +3438,68 @@ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
+     }
+     const int vl = (int)svcntd();
+     const svbool_t ptrue = svptrue_b64();
+-    int col = 0;
+-    for (; col + 4 <= m; col += 4) {
+-        const double* c0 = panel + (size_t)(col + 0) * lda + rBeg;
+-        const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
+-        svfloat64_t s0 = svdup_n_f64(0.0), s1 = svdup_n_f64(0.0);
+-        svfloat64_t s2 = svdup_n_f64(0.0), s3 = svdup_n_f64(0.0);
+-        for (int k = 0; k < cnt; k += vl) {
+-            svbool_t pg = svwhilelt_b64(k, cnt);
+-            svfloat64_t vu = svld1_f64(pg, uBuf + k);
+-            s0 = svmla_f64_m(pg, s0, svld1_f64(pg, c0 + k), vu);
+-            s1 = svmla_f64_m(pg, s1, svld1_f64(pg, c1 + k), vu);
+-            s2 = svmla_f64_m(pg, s2, svld1_f64(pg, c2 + k), vu);
+-            s3 = svmla_f64_m(pg, s3, svld1_f64(pg, c3 + k), vu);
+-        }
+-        wOut[col + 0] = svaddv_f64(ptrue, s0);
+-        wOut[col + 1] = svaddv_f64(ptrue, s1);
+-        wOut[col + 2] = svaddv_f64(ptrue, s2);
+-        wOut[col + 3] = svaddv_f64(ptrue, s3);
+-    }
+-    for (; col < m; ++col) {
+-        const double* c0 = panel + (size_t)col * lda + rBeg;
+-        svfloat64_t s0 = svdup_n_f64(0.0);
+-        for (int k = 0; k < cnt; k += vl) {
+-            svbool_t pg = svwhilelt_b64(k, cnt);
+-            s0 = svmla_f64_m(pg, s0, svld1_f64(pg, c0 + k), svld1_f64(pg, uBuf + k));
++    std::memset(wOut, 0, (size_t)m * sizeof(double));
++    // L1-tiled kBlock = 512 keeps uBuf[k0..k0+512] (4 KB) hot in L1d across all m columns,
++    // and 8-col unrolling halves uBuf load bandwidth.
++    for (int k0 = 0; k0 < cnt; k0 += 512) {
++        const int kEnd = std::min(k0 + 512, cnt);
++        int col = 0;
++        for (; col + 8 <= m; col += 8) {
++            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg;
++            const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
++            const double* c4 = c3 + lda, *c5 = c4 + lda, *c6 = c5 + lda, *c7 = c6 + lda;
++            svfloat64_t s0 = svdup_n_f64(0.0), s1 = svdup_n_f64(0.0);
++            svfloat64_t s2 = svdup_n_f64(0.0), s3 = svdup_n_f64(0.0);
++            svfloat64_t s4 = svdup_n_f64(0.0), s5 = svdup_n_f64(0.0);
++            svfloat64_t s6 = svdup_n_f64(0.0), s7 = svdup_n_f64(0.0);
++            for (int k = k0; k < kEnd; k += vl) {
++                svbool_t pg = svwhilelt_b64(k, kEnd);
++                svfloat64_t vu = svld1_f64(pg, uBuf + k);
++                s0 = svmla_f64_m(pg, s0, svld1_f64(pg, c0 + k), vu);
++                s1 = svmla_f64_m(pg, s1, svld1_f64(pg, c1 + k), vu);
++                s2 = svmla_f64_m(pg, s2, svld1_f64(pg, c2 + k), vu);
++                s3 = svmla_f64_m(pg, s3, svld1_f64(pg, c3 + k), vu);
++                s4 = svmla_f64_m(pg, s4, svld1_f64(pg, c4 + k), vu);
++                s5 = svmla_f64_m(pg, s5, svld1_f64(pg, c5 + k), vu);
++                s6 = svmla_f64_m(pg, s6, svld1_f64(pg, c6 + k), vu);
++                s7 = svmla_f64_m(pg, s7, svld1_f64(pg, c7 + k), vu);
++            }
++            wOut[col + 0] += svaddv_f64(ptrue, s0);
++            wOut[col + 1] += svaddv_f64(ptrue, s1);
++            wOut[col + 2] += svaddv_f64(ptrue, s2);
++            wOut[col + 3] += svaddv_f64(ptrue, s3);
++            wOut[col + 4] += svaddv_f64(ptrue, s4);
++            wOut[col + 5] += svaddv_f64(ptrue, s5);
++            wOut[col + 6] += svaddv_f64(ptrue, s6);
++            wOut[col + 7] += svaddv_f64(ptrue, s7);
++        }
++        for (; col + 4 <= m; col += 4) {
++            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg;
++            const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
++            svfloat64_t s0 = svdup_n_f64(0.0), s1 = svdup_n_f64(0.0);
++            svfloat64_t s2 = svdup_n_f64(0.0), s3 = svdup_n_f64(0.0);
++            for (int k = k0; k < kEnd; k += vl) {
++                svbool_t pg = svwhilelt_b64(k, kEnd);
++                svfloat64_t vu = svld1_f64(pg, uBuf + k);
++                s0 = svmla_f64_m(pg, s0, svld1_f64(pg, c0 + k), vu);
++                s1 = svmla_f64_m(pg, s1, svld1_f64(pg, c1 + k), vu);
++                s2 = svmla_f64_m(pg, s2, svld1_f64(pg, c2 + k), vu);
++                s3 = svmla_f64_m(pg, s3, svld1_f64(pg, c3 + k), vu);
++            }
++            wOut[col + 0] += svaddv_f64(ptrue, s0);
++            wOut[col + 1] += svaddv_f64(ptrue, s1);
++            wOut[col + 2] += svaddv_f64(ptrue, s2);
++            wOut[col + 3] += svaddv_f64(ptrue, s3);
++        }
++        for (; col < m; ++col) {
++            const double* c0 = panel + (size_t)col * lda + rBeg;
++            svfloat64_t s0 = svdup_n_f64(0.0);
++            for (int k = k0; k < kEnd; k += vl) {
++                svbool_t pg = svwhilelt_b64(k, kEnd);
++                s0 = svmla_f64_m(pg, s0, svld1_f64(pg, c0 + k), svld1_f64(pg, uBuf + k));
++            }
++            wOut[col] += svaddv_f64(ptrue, s0);
+         }
+-        wOut[col] = svaddv_f64(ptrue, s0);
+     }
+ }
+ 
+@@ -3034,7 +3514,40 @@ inline void ForwardDiagMulti(int bj, int m, int lda, int nRhs,
+         for (int c = 0; c < nRhs; ++c) std::swap(r1[c], r2[c]);
+     }
+     std::memcpy(w, curX, (size_t)m * nRhs * sizeof(double));
+-    for (int col = 0; col < m; ++col) {
++    int col = 0;
++    for (; col + 4 <= m; col += 4) {
++        const double* c0 = panel + (size_t)(col + 0) * lda;
++        const double* c1 = c0 + lda;
++        const double* c2 = c1 + lda;
++        const double* c3 = c2 + lda;
++        double* wc0 = w + (size_t)(col + 0) * nRhs;
++        double* wc1 = w + (size_t)(col + 1) * nRhs;
++        double* wc2 = w + (size_t)(col + 2) * nRhs;
++        double* wc3 = w + (size_t)(col + 3) * nRhs;
++        const svfloat64_t vl10 = svdup_n_f64(c0[col + 1]);
++        const svfloat64_t vl20 = svdup_n_f64(c0[col + 2]), vl21 = svdup_n_f64(c1[col + 2]);
++        const svfloat64_t vl30 = svdup_n_f64(c0[col + 3]), vl31 = svdup_n_f64(c1[col + 3]), vl32 = svdup_n_f64(c2[col + 3]);
++        for (int c = 0; c < nRhs; c += vl) {
++            svbool_t pg = svwhilelt_b64(c, nRhs);
++            svfloat64_t vw0 = svld1_f64(pg, wc0 + c);
++            svfloat64_t vw1 = svmls_f64_x(pg, svld1_f64(pg, wc1 + c), vl10, vw0);
++            svfloat64_t vw2 = svmls_f64_x(pg, svmls_f64_x(pg, svld1_f64(pg, wc2 + c), vl20, vw0), vl21, vw1);
++            svfloat64_t vw3 = svmls_f64_x(pg, svmls_f64_x(pg, svmls_f64_x(pg, svld1_f64(pg, wc3 + c), vl30, vw0), vl31, vw1), vl32, vw2);
++            svst1_f64(pg, wc1 + c, vw1);
++            svst1_f64(pg, wc2 + c, vw2);
++            svst1_f64(pg, wc3 + c, vw3);
++            for (int row = col + 4; row < m; ++row) {
++                double* wr = w + (size_t)row * nRhs + c;
++                svfloat64_t vwr = svld1_f64(pg, wr);
++                vwr = svmls_f64_x(pg, vwr, svdup_n_f64(c0[row]), vw0);
++                vwr = svmls_f64_x(pg, vwr, svdup_n_f64(c1[row]), vw1);
++                vwr = svmls_f64_x(pg, vwr, svdup_n_f64(c2[row]), vw2);
++                vwr = svmls_f64_x(pg, vwr, svdup_n_f64(c3[row]), vw3);
++                svst1_f64(pg, wr, vwr);
++            }
++        }
++    }
++    for (; col < m; ++col) {
+         const double* lCol = panel + (size_t)col * lda;
+         const double* wCol = w + (size_t)col * nRhs;
+         for (int row = col + 1; row < m; ++row) {
+@@ -3049,21 +3562,25 @@ inline void ForwardDiagMulti(int bj, int m, int lda, int nRhs,
+         }
+     }
+     for (int i = 0; i < m; ++i) {
+-        const double di = f.diagInv[bj + i];
++        svfloat64_t vdi = svdup_n_f64(f.diagInv[bj + i]);
+         double* xi = curX + (size_t)i * nRhs;
+         const double* wi = w + (size_t)i * nRhs;
+-        for (int c = 0; c < nRhs; ++c) xi[c] = di * wi[c];
++        for (int c = 0; c < nRhs; c += vl) {
++            svbool_t pg = svwhilelt_b64(c, nRhs);
++            svst1_f64(pg, xi + c, svmul_f64_x(pg, vdi, svld1_f64(pg, wi + c)));
++        }
+     }
+     for (int k = p2x2Beg; k < p2x2End; ++k) {
+         const int j2 = f.row2x2[k] - bj;
+-        const double q = f.q2x2[k];
++        svfloat64_t vq = svdup_n_f64(f.q2x2[k]);
+         double* x0 = curX + (size_t)j2 * nRhs;
+         double* x1 = curX + (size_t)(j2 + 1) * nRhs;
+         const double* w0 = w + (size_t)j2 * nRhs;
+         const double* w1 = w + (size_t)(j2 + 1) * nRhs;
+-        for (int c = 0; c < nRhs; ++c) {
+-            x0[c] += q * w1[c];
+-            x1[c] += q * w0[c];
++        for (int c = 0; c < nRhs; c += vl) {
++            svbool_t pg = svwhilelt_b64(c, nRhs);
++            svst1_f64(pg, x0 + c, svmla_f64_x(pg, svld1_f64(pg, x0 + c), vq, svld1_f64(pg, w1 + c)));
++            svst1_f64(pg, x1 + c, svmla_f64_x(pg, svld1_f64(pg, x1 + c), vq, svld1_f64(pg, w0 + c)));
+         }
+     }
+ }
+@@ -3074,16 +3591,72 @@ void L21GemmScatterMulti(int m, int lda, int rBeg, int rEnd, int nRhs,
+                          const int32_t* __restrict rowIds, double* __restrict yP,
+                          int colHi, const int32_t* __restrict colToTop,
+                          double* __restrict topBuf, int& topDirtyLo, int& topDirtyHi) noexcept {
++    (void)colHi; (void)colToTop; (void)topBuf; (void)topDirtyLo; (void)topDirtyHi;
+     if (rBeg >= rEnd) return;
+     const int vl = (int)svcntd();
+-    alignas(64) double out0[32];
++    alignas(64) double out8[8][32];
+     for (int c0 = 0; c0 < nRhs; c0 += vl) {
+         const int cRem = std::min(vl, nRhs - c0);
+         svbool_t pg = svwhilelt_b64(0, cRem);
+-        for (int r0 = rBeg; r0 < rEnd; ++r0) {
++        int r0 = rBeg;
++        // 8-row x VL register-blocked GEMM micro-kernel (8x reuse of curX, 8 independent FMA chains)
++        for (; r0 + 8 <= rEnd; r0 += 8) {
++            svfloat64_t a0 = svdup_n_f64(0.0), a1 = svdup_n_f64(0.0);
++            svfloat64_t a2 = svdup_n_f64(0.0), a3 = svdup_n_f64(0.0);
++            svfloat64_t a4 = svdup_n_f64(0.0), a5 = svdup_n_f64(0.0);
++            svfloat64_t a6 = svdup_n_f64(0.0), a7 = svdup_n_f64(0.0);
++            for (int col = 0; col < m; ++col) {
++                svfloat64_t vx = svld1_f64(pg, curX + (size_t)col * nRhs + c0);
++                const double* p = panel + (size_t)col * lda + r0;
++                a0 = svmla_f64_x(pg, a0, vx, svdup_n_f64(p[0]));
++                a1 = svmla_f64_x(pg, a1, vx, svdup_n_f64(p[1]));
++                a2 = svmla_f64_x(pg, a2, vx, svdup_n_f64(p[2]));
++                a3 = svmla_f64_x(pg, a3, vx, svdup_n_f64(p[3]));
++                a4 = svmla_f64_x(pg, a4, vx, svdup_n_f64(p[4]));
++                a5 = svmla_f64_x(pg, a5, vx, svdup_n_f64(p[5]));
++                a6 = svmla_f64_x(pg, a6, vx, svdup_n_f64(p[6]));
++                a7 = svmla_f64_x(pg, a7, vx, svdup_n_f64(p[7]));
++            }
++            if constexpr (Mode == 0) {
++                auto subStore = [&](int k, svfloat64_t av) {
++                    double* dst = yP + (size_t)rowIds[r0 + k] * nRhs + c0;
++                    svst1_f64(pg, dst, svsub_f64_x(pg, svld1_f64(pg, dst), av));
++                };
++                subStore(0, a0); subStore(1, a1); subStore(2, a2); subStore(3, a3);
++                subStore(4, a4); subStore(5, a5); subStore(6, a6); subStore(7, a7);
++            } else {
++                svst1_f64(pg, out8[0], a0); svst1_f64(pg, out8[1], a1);
++                svst1_f64(pg, out8[2], a2); svst1_f64(pg, out8[3], a3);
++                svst1_f64(pg, out8[4], a4); svst1_f64(pg, out8[5], a5);
++                svst1_f64(pg, out8[6], a6); svst1_f64(pg, out8[7], a7);
++                for (int k = 0; k < 8; ++k) {
++                    const int row = rowIds[r0 + k];
++                    if constexpr (Mode == 1) {
++                        if (row < colHi) {
++                            double* dst = yP + (size_t)row * nRhs + c0;
++                            svst1_f64(pg, dst, svsub_f64_x(pg, svld1_f64(pg, dst), svld1_f64(pg, out8[k])));
++                        } else {
++                            int tc = colToTop[row];
++                            if (tc < topDirtyLo) topDirtyLo = tc;
++                            if (tc > topDirtyHi) topDirtyHi = tc;
++                            double* dst = topBuf + (size_t)tc * nRhs + c0;
++                            svst1_f64(pg, dst, svadd_f64_x(pg, svld1_f64(pg, dst), svld1_f64(pg, out8[k])));
++                        }
++                    } else if constexpr (Mode == 2) {
++                        double* dst = yP + (size_t)row * nRhs + c0;
++                        if (row < colHi) svst1_f64(pg, dst, svsub_f64_x(pg, svld1_f64(pg, dst), svld1_f64(pg, out8[k])));
++                        else for (int c = 0; c < cRem; ++c) AtomicSubDouble(dst + c, out8[k][c]);
++                    } else {
++                        double* dst = yP + (size_t)row * nRhs + c0;
++                        for (int c = 0; c < cRem; ++c) AtomicSubDouble(dst + c, out8[k][c]);
++                    }
++                }
++            }
++        }
++        for (; r0 < rEnd; ++r0) {
+             svfloat64_t a0 = svdup_n_f64(0.0);
+             for (int col = 0; col < m; ++col) {
+-                a0 = svmla_f64_m(pg, a0, svld1_f64(pg, curX + (size_t)col * nRhs + c0),
++                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, curX + (size_t)col * nRhs + c0),
+                                  svdup_n_f64(panel[(size_t)col * lda + r0]));
+             }
+             const int row = rowIds[r0];
+@@ -3105,13 +3678,13 @@ void L21GemmScatterMulti(int m, int lda, int rBeg, int rEnd, int nRhs,
+                 double* dst = yP + (size_t)row * nRhs + c0;
+                 if (row < colHi) svst1_f64(pg, dst, svsub_f64_x(pg, svld1_f64(pg, dst), a0));
+                 else {
+-                    svst1_f64(pg, out0, a0);
+-                    for (int c = 0; c < cRem; ++c) AtomicSubDouble(dst + c, out0[c]);
++                    svst1_f64(pg, out8[0], a0);
++                    for (int c = 0; c < cRem; ++c) AtomicSubDouble(dst + c, out8[0][c]);
+                 }
+             } else {
+                 double* dst = yP + (size_t)row * nRhs + c0;
+-                svst1_f64(pg, out0, a0);
+-                for (int c = 0; c < cRem; ++c) AtomicSubDouble(dst + c, out0[c]);
++                svst1_f64(pg, out8[0], a0);
++                for (int c = 0; c < cRem; ++c) AtomicSubDouble(dst + c, out8[0][c]);
+             }
+         }
+     }
+@@ -3124,10 +3697,38 @@ inline void L21GemmToBufMulti(int m, int lda, int nRhs,
+     const int vl = (int)svcntd();
+     for (int c0 = 0; c0 < nRhs; c0 += vl) {
+         svbool_t pg = svwhilelt_b64(c0, nRhs);
+-        for (int r0 = m; r0 < lda; ++r0) {
++        int r0 = m;
++        for (; r0 + 8 <= lda; r0 += 8) {
++            svfloat64_t a0 = svdup_n_f64(0.0), a1 = svdup_n_f64(0.0);
++            svfloat64_t a2 = svdup_n_f64(0.0), a3 = svdup_n_f64(0.0);
++            svfloat64_t a4 = svdup_n_f64(0.0), a5 = svdup_n_f64(0.0);
++            svfloat64_t a6 = svdup_n_f64(0.0), a7 = svdup_n_f64(0.0);
++            for (int col = 0; col < m; ++col) {
++                svfloat64_t vx = svld1_f64(pg, curX + (size_t)col * nRhs + c0);
++                const double* p = panel + (size_t)col * lda + r0;
++                a0 = svmla_f64_x(pg, a0, vx, svdup_n_f64(p[0]));
++                a1 = svmla_f64_x(pg, a1, vx, svdup_n_f64(p[1]));
++                a2 = svmla_f64_x(pg, a2, vx, svdup_n_f64(p[2]));
++                a3 = svmla_f64_x(pg, a3, vx, svdup_n_f64(p[3]));
++                a4 = svmla_f64_x(pg, a4, vx, svdup_n_f64(p[4]));
++                a5 = svmla_f64_x(pg, a5, vx, svdup_n_f64(p[5]));
++                a6 = svmla_f64_x(pg, a6, vx, svdup_n_f64(p[6]));
++                a7 = svmla_f64_x(pg, a7, vx, svdup_n_f64(p[7]));
++            }
++            const int base = r0 - m;
++            svst1_f64(pg, outBuf + (size_t)(base + 0) * nRhs + c0, a0);
++            svst1_f64(pg, outBuf + (size_t)(base + 1) * nRhs + c0, a1);
++            svst1_f64(pg, outBuf + (size_t)(base + 2) * nRhs + c0, a2);
++            svst1_f64(pg, outBuf + (size_t)(base + 3) * nRhs + c0, a3);
++            svst1_f64(pg, outBuf + (size_t)(base + 4) * nRhs + c0, a4);
++            svst1_f64(pg, outBuf + (size_t)(base + 5) * nRhs + c0, a5);
++            svst1_f64(pg, outBuf + (size_t)(base + 6) * nRhs + c0, a6);
++            svst1_f64(pg, outBuf + (size_t)(base + 7) * nRhs + c0, a7);
++        }
++        for (; r0 < lda; ++r0) {
+             svfloat64_t a0 = svdup_n_f64(0.0);
+             for (int col = 0; col < m; ++col) {
+-                a0 = svmla_f64_m(pg, a0, svld1_f64(pg, curX + (size_t)col * nRhs + c0),
++                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, curX + (size_t)col * nRhs + c0),
+                                  svdup_n_f64(panel[(size_t)col * lda + r0]));
+             }
+             svst1_f64(pg, outBuf + (size_t)(r0 - m) * nRhs + c0, a0);
+@@ -3149,11 +3750,29 @@ inline void L21TransGatherGemmMulti(int m, int lda, int rBeg, int rEnd, int nRhs
+     const int vl = (int)svcntd();
+     for (int c0 = 0; c0 < nRhs; c0 += vl) {
+         svbool_t pg = svwhilelt_b64(c0, nRhs);
+-        for (int col = 0; col < m; ++col) {
++        int col = 0;
++        for (; col + 4 <= m; col += 4) {
++            const double* l0 = panel + (size_t)(col + 0) * lda + rBeg;
++            const double* l1 = l0 + lda, *l2 = l1 + lda, *l3 = l2 + lda;
++            svfloat64_t s0 = svdup_n_f64(0.0), s1 = svdup_n_f64(0.0);
++            svfloat64_t s2 = svdup_n_f64(0.0), s3 = svdup_n_f64(0.0);
++            for (int k = 0; k < cnt; ++k) {
++                svfloat64_t vu = svld1_f64(pg, uBuf + (size_t)k * nRhs + c0);
++                s0 = svmla_f64_x(pg, s0, vu, svdup_n_f64(l0[k]));
++                s1 = svmla_f64_x(pg, s1, vu, svdup_n_f64(l1[k]));
++                s2 = svmla_f64_x(pg, s2, vu, svdup_n_f64(l2[k]));
++                s3 = svmla_f64_x(pg, s3, vu, svdup_n_f64(l3[k]));
++            }
++            svst1_f64(pg, wOut + (size_t)(col + 0) * nRhs + c0, s0);
++            svst1_f64(pg, wOut + (size_t)(col + 1) * nRhs + c0, s1);
++            svst1_f64(pg, wOut + (size_t)(col + 2) * nRhs + c0, s2);
++            svst1_f64(pg, wOut + (size_t)(col + 3) * nRhs + c0, s3);
++        }
++        for (; col < m; ++col) {
+             const double* l0 = panel + (size_t)col * lda + rBeg;
+             svfloat64_t s0 = svdup_n_f64(0.0);
+             for (int k = 0; k < cnt; ++k) {
+-                s0 = svmla_f64_m(pg, s0, svld1_f64(pg, uBuf + (size_t)k * nRhs + c0), svdup_n_f64(l0[k]));
++                s0 = svmla_f64_x(pg, s0, svld1_f64(pg, uBuf + (size_t)k * nRhs + c0), svdup_n_f64(l0[k]));
+             }
+             svst1_f64(pg, wOut + (size_t)col * nRhs + c0, s0);
+         }
+@@ -3167,25 +3786,62 @@ inline void BackwardDiagMulti(int bj, int m, int lda, int nRhs, bool applyUpdate
+     const int vl = (int)svcntd();
+     if (applyUpdate) {
+         for (int i = 0; i < m; ++i) {
+-            const double di = f.diagInv[bj + i];
++            svfloat64_t vdi = svdup_n_f64(f.diagInv[bj + i]);
+             double* xi = curX + (size_t)i * nRhs;
+             const double* wi = w + (size_t)i * nRhs;
+-            for (int c = 0; c < nRhs; ++c) xi[c] -= di * wi[c];
++            for (int c = 0; c < nRhs; c += vl) {
++                svbool_t pg = svwhilelt_b64(c, nRhs);
++                svst1_f64(pg, xi + c, svmls_f64_x(pg, svld1_f64(pg, xi + c), vdi, svld1_f64(pg, wi + c)));
++            }
+         }
+         for (int k = p2x2Beg; k < p2x2End; ++k) {
+             const int j2 = f.row2x2[k] - bj;
+-            const double q = f.q2x2[k];
++            svfloat64_t vq = svdup_n_f64(f.q2x2[k]);
+             double* x0 = curX + (size_t)j2 * nRhs;
+             double* x1 = curX + (size_t)(j2 + 1) * nRhs;
+             const double* w0 = w + (size_t)j2 * nRhs;
+             const double* w1 = w + (size_t)(j2 + 1) * nRhs;
+-            for (int c = 0; c < nRhs; ++c) {
+-                x0[c] -= q * w1[c];
+-                x1[c] -= q * w0[c];
++            for (int c = 0; c < nRhs; c += vl) {
++                svbool_t pg = svwhilelt_b64(c, nRhs);
++                svst1_f64(pg, x0 + c, svmls_f64_x(pg, svld1_f64(pg, x0 + c), vq, svld1_f64(pg, w1 + c)));
++                svst1_f64(pg, x1 + c, svmls_f64_x(pg, svld1_f64(pg, x1 + c), vq, svld1_f64(pg, w0 + c)));
+             }
+         }
+     }
+-    for (int col = m - 1; col >= 0; --col) {
++    int col = m - 1;
++    for (; col >= 3; col -= 4) {
++        const int c3i = col, c2i = col - 1, c1i = col - 2, c0i = col - 3;
++        const double* c0 = panel + (size_t)c0i * lda;
++        const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
++        double* x0 = curX + (size_t)c0i * nRhs;
++        double* x1 = curX + (size_t)c1i * nRhs;
++        double* x2 = curX + (size_t)c2i * nRhs;
++        double* x3 = curX + (size_t)c3i * nRhs;
++        const svfloat64_t vl23 = svdup_n_f64(c2[c3i]);
++        const svfloat64_t vl13 = svdup_n_f64(c1[c3i]), vl12 = svdup_n_f64(c1[c2i]);
++        const svfloat64_t vl03 = svdup_n_f64(c0[c3i]), vl02 = svdup_n_f64(c0[c2i]), vl01 = svdup_n_f64(c0[c1i]);
++        for (int c = 0; c < nRhs; c += vl) {
++            svbool_t pg = svwhilelt_b64(c, nRhs);
++            svfloat64_t s0 = svdup_n_f64(0.0), s1 = svdup_n_f64(0.0);
++            svfloat64_t s2 = svdup_n_f64(0.0), s3 = svdup_n_f64(0.0);
++            for (int row = c3i + 1; row < m; ++row) {
++                svfloat64_t vx = svld1_f64(pg, curX + (size_t)row * nRhs + c);
++                s0 = svmla_f64_x(pg, s0, vx, svdup_n_f64(c0[row]));
++                s1 = svmla_f64_x(pg, s1, vx, svdup_n_f64(c1[row]));
++                s2 = svmla_f64_x(pg, s2, vx, svdup_n_f64(c2[row]));
++                s3 = svmla_f64_x(pg, s3, vx, svdup_n_f64(c3[row]));
++            }
++            svfloat64_t vx3 = svsub_f64_x(pg, svld1_f64(pg, x3 + c), s3);
++            svfloat64_t vx2 = svmls_f64_x(pg, svsub_f64_x(pg, svld1_f64(pg, x2 + c), s2), vl23, vx3);
++            svfloat64_t vx1 = svmls_f64_x(pg, svmls_f64_x(pg, svsub_f64_x(pg, svld1_f64(pg, x1 + c), s1), vl13, vx3), vl12, vx2);
++            svfloat64_t vx0 = svmls_f64_x(pg, svmls_f64_x(pg, svmls_f64_x(pg, svsub_f64_x(pg, svld1_f64(pg, x0 + c), s0), vl03, vx3), vl02, vx2), vl01, vx1);
++            svst1_f64(pg, x3 + c, vx3);
++            svst1_f64(pg, x2 + c, vx2);
++            svst1_f64(pg, x1 + c, vx1);
++            svst1_f64(pg, x0 + c, vx0);
++        }
++    }
++    for (; col >= 0; --col) {
+         const double* lCol = panel + (size_t)col * lda;
+         double* xCol = curX + (size_t)col * nRhs;
+         for (int row = col + 1; row < m; ++row) {
+diff --git a/src/solve_plan.hpp b/src/solve_plan.hpp
+index 25e4593..c2a5237 100644
+--- a/src/solve_plan.hpp
++++ b/src/solve_plan.hpp
+@@ -38,6 +38,33 @@ inline uint64_t FastHashBytes(const void* data, size_t nBytes, uint64_t seed = 0
+     return h;
+ }
+ 
++inline uint64_t HashIntArrayBounded(const int32_t* arr, int len, uint64_t h) noexcept {
++    if (!arr || len <= 0) return h;
++    if (len <= 16384) {
++        return FastHashBytes(arr, (size_t)len * sizeof(int32_t), h);
++    }
++    const int step = std::max(1, len / 4096);
++    for (int i = 0; i < len; i += step) {
++        h ^= (uint64_t)(uint32_t)arr[i];
++        h *= 0x94D049BB133111EBULL;
++        h ^= (h >> 31);
++    }
++    h ^= (uint64_t)(uint32_t)arr[len - 1];
++    return h * 0x94D049BB133111EBULL;
++}
++
++// Exact balanced block range partitioning (eliminates ceiling idle-thread waste)
++inline void SplitBlockRange(int rTotal, int blkSize, int tid, int numT, int offset,
++                            int& rBeg, int& rEnd) noexcept {
++    const int nBlocks = (rTotal + blkSize - 1) / blkSize;
++    const int base = nBlocks / numT;
++    const int rem = nBlocks % numT;
++    const int bBeg = tid * base + std::min(tid, rem);
++    const int bEnd = bBeg + base + (tid < rem ? 1 : 0);
++    rBeg = offset + std::min(rTotal, bBeg * blkSize);
++    rEnd = offset + std::min(rTotal, bEnd * blkSize);
++}
++
+ struct SubtreeRange {
+     int supLo;
+     int supHi;
+@@ -53,98 +80,54 @@ struct TopLevelGroup {
+     std::vector<int32_t> bigTopIdx;
+ };
+ 
+-struct PlanFingerprint {
+-    const NcsLdlFactorData* facPtr = nullptr;
+-    const void* memPtr = nullptr;
+-    uint64_t memBytes = 0;
+-    int32_t nOld = 0, n = 0, nSup = 0, num2x2 = 0, numSwapPairs = 0, hasScale = 0;
++// Purely symbolic fingerprint: independent of numeric values, swaps, 2x2 pivots, or buffer reallocation.
++// Guarantees 100% SymbolicPlan cache hit across repeated Factorize() calls on the same sparsity pattern.
++struct SymbolicFingerprint {
++    int32_t nOld = 0, n = 0, nSup = 0;
+     int64_t nFacNz = 0;
+-    const int32_t* supColStart = nullptr;
+-    const int32_t* supRowPtr = nullptr;
+-    const double* values = nullptr;
+-    const double* diagInv = nullptr;
+-    uint64_t structHash = 0;
+     int numThreads = 0;
+     bool deterministic = false;
+     int affinityMode = 0;
+-
+-    static uint64_t hashIntArrayBounded(const int32_t* arr, int len, uint64_t h) noexcept {
+-        if (!arr || len <= 0) return h;
+-        if (len <= 16384) {
+-            return FastHashBytes(arr, (size_t)len * sizeof(int32_t), h);
+-        }
+-        const int step = len / 4096;
+-        for (int i = 0; i < len; i += step) {
+-            h ^= (uint64_t)(uint32_t)arr[i];
+-            h *= 0x94D049BB133111EBULL;
+-            h ^= (h >> 31);
+-        }
+-        h ^= (uint64_t)(uint32_t)arr[len - 1];
+-        return h * 0x94D049BB133111EBULL;
+-    }
++    uint64_t symHash = 0;
+ 
+     static uint64_t computeHash(const NcsLdlFactorData& f) noexcept {
+         uint64_t h = 0x9E3779B97F4A7C15ULL;
+-        h = hashIntArrayBounded(f.supColStart, f.nSup + 1, h);
+-        h = hashIntArrayBounded(f.supRowPtr, f.nSup + 1, h);
+-        h = hashIntArrayBounded(f.supParent, f.nSup, h);
+-        h = hashIntArrayBounded(f.numSwaps, f.nSup, h);
+-        h = hashIntArrayBounded(f.row2x2, f.num2x2, h);
+-        h = hashIntArrayBounded(f.swaps, 2 * f.numSwapPairs, h);
+-        h = hashIntArrayBounded(f.permInv, f.n, h);
+-        h = hashIntArrayBounded(f.oldToNew, f.nOld, h);
+-        if (f.nFacNz > 0 && f.values) {
+-            int64_t step = std::max<int64_t>(1, f.nFacNz / 64);
+-            for (int64_t i = 0; i < f.nFacNz; i += step) {
+-                uint64_t bits;
+-                std::memcpy(&bits, &f.values[i], 8);
+-                h ^= bits;
+-                h *= 0x94D049BB133111EBULL;
+-            }
++        h = HashIntArrayBounded(f.supColStart, f.nSup + 1, h);
++        h = HashIntArrayBounded(f.supRowPtr, f.nSup + 1, h);
++        h = HashIntArrayBounded(f.supParent, f.nSup, h);
++        h = HashIntArrayBounded(f.permInv, f.n, h);
++        h = HashIntArrayBounded(f.oldToNew, f.nOld, h);
++        if (f.nSup > 0 && f.supRowPtr && f.supRowIds) {
++            h = HashIntArrayBounded(f.supRowIds, f.supRowPtr[f.nSup], h);
+         }
+-        if (f.hasScale != 0 && f.rhsScale && f.n > 0) {
+-            int step = std::max(1, f.n / 64);
+-            for (int i = 0; i < f.n; i += step) {
+-                uint64_t bits;
+-                std::memcpy(&bits, &f.rhsScale[i], 8);
+-                h ^= bits;
+-                h *= 0x94D049BB133111EBULL;
+-            }
++        if (f.nSup > 0 && f.childrenPtr) {
++            h = HashIntArrayBounded(f.childrenPtr, f.nSup + 1, h);
+         }
+         return h;
+     }
+ 
+-    bool matches(const NcsLdlFactorData& f, int th, bool det, int aff) const noexcept {
+-        if (facPtr != &f || memPtr != f._mem || memBytes != f._memBytes ||
+-            numThreads != th || deterministic != det || affinityMode != aff) {
+-            return false;
+-        }
+-        if (nOld != f.nOld || n != f.n || nSup != f.nSup || nFacNz != f.nFacNz) return false;
+-        if (num2x2 != f.num2x2 || numSwapPairs != f.numSwapPairs || hasScale != f.hasScale) return false;
+-        if (supColStart != f.supColStart || supRowPtr != f.supRowPtr || values != f.values || diagInv != f.diagInv) return false;
+-        return structHash == computeHash(f);
+-    }
+-
+-    static PlanFingerprint make(const NcsLdlFactorData& f, int th, bool det, int aff) noexcept {
+-        PlanFingerprint fp;
+-        fp.facPtr = &f;
+-        fp.memPtr = f._mem;
+-        fp.memBytes = f._memBytes;
+-        fp.nOld = f.nOld; fp.n = f.n; fp.nSup = f.nSup;
+-        fp.num2x2 = f.num2x2; fp.numSwapPairs = f.numSwapPairs; fp.hasScale = f.hasScale;
++    static SymbolicFingerprint make(const NcsLdlFactorData& f, int th, bool det, int aff) noexcept {
++        SymbolicFingerprint fp;
++        fp.nOld = f.nOld;
++        fp.n = f.n;
++        fp.nSup = f.nSup;
+         fp.nFacNz = f.nFacNz;
+-        fp.supColStart = f.supColStart; fp.supRowPtr = f.supRowPtr;
+-        fp.values = f.values; fp.diagInv = f.diagInv;
+-        fp.structHash = computeHash(f);
+         fp.numThreads = th;
+         fp.deterministic = det;
+         fp.affinityMode = aff;
++        fp.symHash = computeHash(f);
+         return fp;
+     }
++
++    bool equals(const SymbolicFingerprint& o) const noexcept {
++        return nOld == o.nOld && n == o.n && nSup == o.nSup && nFacNz == o.nFacNz &&
++               numThreads == o.numThreads && deterministic == o.deterministic &&
++               affinityMode == o.affinityMode && symHash == o.symHash;
++    }
+ };
+ 
+-struct FactorPlan {
+-    PlanFingerprint fp;
++struct SymbolicPlan {
++    SymbolicFingerprint fp;
+     int effThreads = 1;
+     bool deterministic = false;
+     std::vector<int> cpuMap;
+@@ -152,10 +135,7 @@ struct FactorPlan {
+     bool identityOldToNew = true;
+ 
+     std::vector<int32_t> inGatherIdx;
+-    std::vector<double> permScale;
+ 
+-    std::vector<int32_t> swapOff;
+-    std::vector<int32_t> p2x2Off;
+     int maxSupSize = 1;
+     int maxRowsRest = 0;
+ 
+@@ -172,57 +152,149 @@ struct FactorPlan {
+     std::vector<PullSegment> pullSegs;
+ };
+ 
+-inline std::shared_ptr<const FactorPlan> BuildFactorPlan(const NcsLdlFactorData& f, int reqThreads, bool deterministic) {
+-    const int affMode = (int)GetAffinityPolicy();
+-    auto plan = std::make_shared<FactorPlan>();
+-    plan->fp = PlanFingerprint::make(f, reqThreads, deterministic, affMode);
+-    plan->deterministic = deterministic;
++struct NumericFingerprint {
++    const NcsLdlFactorData* facPtr = nullptr;
++    const void* memPtr = nullptr;
++    uint64_t memBytes = 0;
++    int32_t nOld = 0, n = 0, nSup = 0, num2x2 = 0, numSwapPairs = 0;
++    int64_t nFacNz = 0;
++    const int32_t* supColStart = nullptr;
++    const int32_t* supRowPtr = nullptr;
++    const int32_t* numSwaps = nullptr;
++    const int32_t* row2x2 = nullptr;
++    uint64_t numHash = 0;
++    int numThreads = 0;
++    bool deterministic = false;
++    int affinityMode = 0;
+ 
+-    plan->identityOldToNew = (f.nOld == f.n);
+-    std::vector<int32_t> newToOld(f.n, 0);
+-    for (int iOld = 0; iOld < f.nOld; ++iOld) {
+-        int iNew = f.oldToNew[iOld];
+-        if (iNew != iOld) plan->identityOldToNew = false;
+-        if (iNew >= 0) newToOld[iNew] = iOld;
++    static uint64_t computeNumHash(const NcsLdlFactorData& f) noexcept {
++        uint64_t h = 0xD1B54A32D192ED03ULL;
++        h = HashIntArrayBounded(f.numSwaps, f.nSup, h);
++        h = HashIntArrayBounded(f.row2x2, f.num2x2, h);
++        return h;
++    }
++
++    static NumericFingerprint make(const NcsLdlFactorData& f, int th, bool det, int aff) noexcept {
++        NumericFingerprint fp;
++        fp.facPtr = &f;
++        fp.memPtr = f._mem;
++        fp.memBytes = f._memBytes;
++        fp.nOld = f.nOld;
++        fp.n = f.n;
++        fp.nSup = f.nSup;
++        fp.num2x2 = f.num2x2;
++        fp.numSwapPairs = f.numSwapPairs;
++        fp.nFacNz = f.nFacNz;
++        fp.supColStart = f.supColStart;
++        fp.supRowPtr = f.supRowPtr;
++        fp.numSwaps = f.numSwaps;
++        fp.row2x2 = f.row2x2;
++        fp.numHash = computeNumHash(f);
++        fp.numThreads = th;
++        fp.deterministic = det;
++        fp.affinityMode = aff;
++        return fp;
+     }
+-    plan->inGatherIdx.resize(f.n);
+-    if (f.hasScale != 0) plan->permScale.resize(f.n);
+-    for (int p = 0; p < f.n; ++p) {
+-        int iNew = f.permInv[p];
+-        plan->inGatherIdx[p] = newToOld[iNew];
+-        if (f.hasScale != 0) plan->permScale[p] = f.rhsScale[iNew];
++
++    bool matches(const NcsLdlFactorData& f, int th, bool det, int aff) const noexcept {
++        if (facPtr != &f || memPtr != f._mem || memBytes != f._memBytes ||
++            numThreads != th || deterministic != det || affinityMode != aff) {
++            return false;
++        }
++        if (nOld != f.nOld || n != f.n || nSup != f.nSup || nFacNz != f.nFacNz) return false;
++        if (num2x2 != f.num2x2 || numSwapPairs != f.numSwapPairs) return false;
++        if (supColStart != f.supColStart || supRowPtr != f.supRowPtr ||
++            numSwaps != f.numSwaps || row2x2 != f.row2x2) return false;
++        return numHash == computeNumHash(f);
+     }
++};
++
++struct FactorPlan {
++    NumericFingerprint fp;
++    std::shared_ptr<const SymbolicPlan> sym;
++    // Public convenience mirrors for callers (e.g. iter_refine.hpp)
++    int effThreads = 1;
++    bool deterministic = false;
++    std::vector<int> cpuMap;
++
++    // Lightweight numeric-phase offsets rebuilt in O(nSup + num2x2) when pivoting changes
++    std::vector<int32_t> swapOff;
++    std::vector<int32_t> p2x2Off;
++};
++
++inline std::shared_ptr<const SymbolicPlan> BuildSymbolicPlan(const NcsLdlFactorData& f,
++                                                             const SymbolicFingerprint& symFp,
++                                                             int reqThreads, bool deterministic) {
++    auto sp = std::make_shared<SymbolicPlan>();
++    sp->fp = symFp;
++    sp->deterministic = deterministic;
+ 
+-    plan->swapOff.resize(f.nSup + 1, 0);
+-    plan->p2x2Off.resize(f.nSup + 1, 0);
+     int64_t totalWork = 0;
+     std::vector<int64_t> nodeWork(f.nSup, 0);
+     for (int j = 0; j < f.nSup; ++j) {
+-        plan->swapOff[j + 1] = plan->swapOff[j] + f.numSwaps[j];
+         int sz = f.supColStart[j + 1] - f.supColStart[j];
+         int nr = f.supRowPtr[j + 1] - f.supRowPtr[j];
+-        plan->maxSupSize = std::max(plan->maxSupSize, sz);
+-        plan->maxRowsRest = std::max(plan->maxRowsRest, nr - sz);
++        sp->maxSupSize = std::max(sp->maxSupSize, sz);
++        sp->maxRowsRest = std::max(sp->maxRowsRest, nr - sz);
+         nodeWork[j] = (int64_t)nr * sz + 24;
+         totalWork += nodeWork[j];
+     }
+-    for (int k = 0; k < f.num2x2; ++k) {
+-        int j = f.idSup[f.row2x2[k]];
+-        plan->p2x2Off[j + 1]++;
+-    }
+-    for (int j = 0; j < f.nSup; ++j) {
+-        plan->p2x2Off[j + 1] += plan->p2x2Off[j];
+-    }
+ 
+     int T = std::max(1, reqThreads);
++    const auto& topo = GetCpuTopology();
+     if (totalWork < 32768 || f.nSup <= 1) {
+-        plan->effThreads = 1;
+-        return plan;
++        sp->effThreads = 1;
++    } else {
++        sp->effThreads = T;
++        sp->cpuMap = topo.buildDomainAssignment(T);
++        sp->topBufCapDoubles = topo.adaptiveTopBufCap(T);
++    }
++
++    // Build inGatherIdx (parallelized for large n to cut cold-start latency)
++    sp->identityOldToNew = (f.nOld == f.n);
++    std::vector<int32_t> newToOld(f.n, 0);
++    if (sp->effThreads > 1 && f.nOld >= 262144) {
++        std::atomic<int> notIdent{sp->identityOldToNew ? 0 : 1};
++        GetSpinPool().parallelRun(sp->effThreads, sp->cpuMap, [&](int tid, int numT) {
++            const int chunk = (f.nOld + numT - 1) / numT;
++            const int beg = std::min(f.nOld, tid * chunk);
++            const int end = std::min(f.nOld, (tid + 1) * chunk);
++            bool localDiff = false;
++            for (int iOld = beg; iOld < end; ++iOld) {
++                int iNew = f.oldToNew[iOld];
++                if (iNew != iOld) localDiff = true;
++                if (iNew >= 0) newToOld[iNew] = iOld;
++            }
++            if (localDiff) notIdent.store(1, std::memory_order_relaxed);
++        });
++        sp->identityOldToNew = (notIdent.load(std::memory_order_relaxed) == 0);
++    } else {
++        for (int iOld = 0; iOld < f.nOld; ++iOld) {
++            int iNew = f.oldToNew[iOld];
++            if (iNew != iOld) sp->identityOldToNew = false;
++            if (iNew >= 0) newToOld[iNew] = iOld;
++        }
++    }
++
++    sp->inGatherIdx.resize(f.n);
++    if (sp->effThreads > 1 && f.n >= 262144) {
++        GetSpinPool().parallelRun(sp->effThreads, sp->cpuMap, [&](int tid, int numT) {
++            const int chunk = (f.n + numT - 1) / numT;
++            const int beg = std::min(f.n, tid * chunk);
++            const int end = std::min(f.n, (tid + 1) * chunk);
++            for (int p = beg; p < end; ++p) {
++                sp->inGatherIdx[p] = newToOld[f.permInv[p]];
++            }
++        });
++    } else {
++        for (int p = 0; p < f.n; ++p) {
++            sp->inGatherIdx[p] = newToOld[f.permInv[p]];
++        }
++    }
++
++    if (sp->effThreads <= 1) {
++        return sp;
+     }
+-    const auto& topo = GetCpuTopology();
+-    plan->effThreads = T;
+-    plan->cpuMap = topo.buildDomainAssignment(T);
+-    plan->topBufCapDoubles = topo.adaptiveTopBufCap(T);
+ 
+     std::vector<int32_t> subMin(f.nSup), subMax(f.nSup), subCnt(f.nSup, 1);
+     std::vector<int64_t> subWork = nodeWork;
+@@ -291,15 +363,15 @@ inline std::shared_ptr<const FactorPlan> BuildFactorPlan(const NcsLdlFactorData&
+         std::priority_queue<P, std::vector<P>, std::greater<P>> pq;
+         for (int t = 0; t < T; ++t) pq.push({0, t});
+ 
+-        plan->threadSubtrees.resize(T);
++        sp->threadSubtrees.resize(T);
+         for (int idx : order) {
+-            auto [load, tid] = pq.top();
++            auto topItem = pq.top();
+             pq.pop();
+-            plan->threadSubtrees[tid].push_back(merged[idx]);
+-            pq.push({load + merged[idx].work, tid});
++            sp->threadSubtrees[topItem.second].push_back(merged[idx]);
++            pq.push({topItem.first + merged[idx].work, topItem.second});
+         }
+         for (int t = 0; t < T; ++t) {
+-            std::sort(plan->threadSubtrees[t].begin(), plan->threadSubtrees[t].end(),
++            std::sort(sp->threadSubtrees[t].begin(), sp->threadSubtrees[t].end(),
+                       [](const SubtreeRange& a, const SubtreeRange& b) { return a.supLo < b.supLo; });
+         }
+     }
+@@ -310,16 +382,16 @@ inline std::shared_ptr<const FactorPlan> BuildFactorPlan(const NcsLdlFactorData&
+     }
+ 
+     if (!topNodes.empty()) {
+-        plan->colToTop.assign(f.n, -1);
++        sp->colToTop.assign(f.n, -1);
+         int topColCursor = 0;
+         for (int j : topNodes) {
+             int bj = f.supColStart[j], cEnd = f.supColStart[j + 1];
+             for (int c = bj; c < cEnd; ++c) {
+-                plan->colToTop[c] = topColCursor++;
+-                plan->topToCol.push_back(c);
++                sp->colToTop[c] = topColCursor++;
++                sp->topToCol.push_back(c);
+             }
+         }
+-        plan->nTopCols = topColCursor;
++        sp->nTopCols = topColCursor;
+ 
+         std::vector<int> fwdLv(f.nSup, -1);
+         int maxFwdLv = 0;
+@@ -343,12 +415,14 @@ inline std::shared_ptr<const FactorPlan> BuildFactorPlan(const NcsLdlFactorData&
+             maxBwdLv = std::max(maxBwdLv, lv);
+         }
+ 
++        const int64_t singleBigThresh = std::max<int64_t>(32768, (int64_t)T * 2048);
+         auto isBigNode = [&](int j, int levelNodeCount) -> bool {
+             int sz = f.supColStart[j + 1] - f.supColStart[j];
+             int r = (f.supRowPtr[j + 1] - f.supRowPtr[j]) - sz;
+             if (r < 384) return false;
+-            if (levelNodeCount == 1) return (int64_t)r * sz >= 16384;
+-            return ((int64_t)r * sz >= 65536) && (levelNodeCount <= 4 || (int64_t)r * sz >= 262144);
++            int64_t area = (int64_t)r * sz;
++            if (levelNodeCount == 1) return area >= singleBigThresh;
++            return (area >= 65536) && (levelNodeCount <= 4 || area >= 262144);
+         };
+ 
+         std::vector<std::vector<int>> tmpFwd(maxFwdLv + 1), tmpBwd(maxBwdLv + 1);
+@@ -364,10 +438,10 @@ inline std::shared_ptr<const FactorPlan> BuildFactorPlan(const NcsLdlFactorData&
+             for (int ti = 0; ti < nTopSup; ++ti) supToTopIdx[topNodes[ti]] = ti;
+         }
+ 
+-        plan->fwdTopLevels.resize(maxFwdLv + 1);
++        sp->fwdTopLevels.resize(maxFwdLv + 1);
+         for (int l = 0; l <= maxFwdLv; ++l) {
+             int cnt = (int)tmpFwd[l].size();
+-            auto& grp = plan->fwdTopLevels[l];
++            auto& grp = sp->fwdTopLevels[l];
+             for (int j : tmpFwd[l]) {
+                 if (isBigNode(j, cnt)) {
+                     grp.bigNodes.push_back(j);
+@@ -383,7 +457,7 @@ inline std::shared_ptr<const FactorPlan> BuildFactorPlan(const NcsLdlFactorData&
+             std::vector<int64_t> topSendOff(nTopSup, -1);
+             int64_t totalSendRows = 0;
+             for (int l = 0; l <= maxFwdLv; ++l) {
+-                auto& grp = plan->fwdTopLevels[l];
++                auto& grp = sp->fwdTopLevels[l];
+                 const size_t nSmall = grp.smallNodes.size();
+                 grp.smallSendOff.assign(nSmall, -1);
+                 if (nSmall >= 2) {
+@@ -399,7 +473,7 @@ inline std::shared_ptr<const FactorPlan> BuildFactorPlan(const NcsLdlFactorData&
+                     }
+                 }
+             }
+-            plan->totalSendRows = totalSendRows;
++            sp->totalSendRows = totalSendRows;
+ 
+             if (totalSendRows > 0) {
+                 std::vector<int32_t> pullCounts(nTopSup, 0);
+@@ -420,13 +494,13 @@ inline std::shared_ptr<const FactorPlan> BuildFactorPlan(const NcsLdlFactorData&
+                         while (r < lda && rowIds[r] < dstHi) ++r;
+                     }
+                 }
+-                plan->topSupPullPtr.assign(nTopSup + 1, 0);
++                sp->topSupPullPtr.assign(nTopSup + 1, 0);
+                 for (int ti = 0; ti < nTopSup; ++ti) {
+-                    plan->topSupPullPtr[ti + 1] = plan->topSupPullPtr[ti] + pullCounts[ti];
++                    sp->topSupPullPtr[ti + 1] = sp->topSupPullPtr[ti] + pullCounts[ti];
+                 }
+-                plan->pullSegs.resize(plan->topSupPullPtr[nTopSup]);
++                sp->pullSegs.resize(sp->topSupPullPtr[nTopSup]);
+ 
+-                std::vector<int32_t> writePos = plan->topSupPullPtr;
++                std::vector<int32_t> writePos = sp->topSupPullPtr;
+                 for (int srcTi = 0; srcTi < nTopSup; ++srcTi) {
+                     int64_t baseSend = topSendOff[srcTi];
+                     if (baseSend < 0) continue;
+@@ -444,7 +518,7 @@ inline std::shared_ptr<const FactorPlan> BuildFactorPlan(const NcsLdlFactorData&
+                         ++r;
+                         while (r < lda && rowIds[r] < dstHi) ++r;
+                         if (dstTi >= 0) {
+-                            plan->pullSegs[writePos[dstTi]++] = PullSegment{
++                            sp->pullSegs[writePos[dstTi]++] = PullSegment{
+                                 baseSend + (rStart - m),
+                                 rowStart + rStart,
+                                 r - rStart
+@@ -455,41 +529,94 @@ inline std::shared_ptr<const FactorPlan> BuildFactorPlan(const NcsLdlFactorData&
+             }
+         }
+ 
+-        plan->bwdTopLevels.resize(maxBwdLv + 1);
++        sp->bwdTopLevels.resize(maxBwdLv + 1);
+         for (int l = 0; l <= maxBwdLv; ++l) {
+             int cnt = (int)tmpBwd[l].size();
+             for (int j : tmpBwd[l]) {
+-                if (isBigNode(j, cnt)) plan->bwdTopLevels[l].bigNodes.push_back(j);
+-                else plan->bwdTopLevels[l].smallNodes.push_back(j);
++                if (isBigNode(j, cnt)) sp->bwdTopLevels[l].bigNodes.push_back(j);
++                else sp->bwdTopLevels[l].smallNodes.push_back(j);
+             }
+         }
+     }
+ 
++    return sp;
++}
++
++inline std::shared_ptr<const FactorPlan> BuildNumericPlan(const NcsLdlFactorData& f,
++                                                          std::shared_ptr<const SymbolicPlan> sym,
++                                                          int reqThreads, bool deterministic, int affMode) {
++    auto plan = std::make_shared<FactorPlan>();
++    plan->fp = NumericFingerprint::make(f, reqThreads, deterministic, affMode);
++    plan->effThreads = sym->effThreads;
++    plan->deterministic = sym->deterministic;
++    plan->cpuMap = sym->cpuMap;
++    plan->sym = std::move(sym);
++
++    plan->swapOff.resize((size_t)f.nSup + 1, 0);
++    plan->p2x2Off.resize((size_t)f.nSup + 1, 0);
++    for (int j = 0; j < f.nSup; ++j) {
++        plan->swapOff[j + 1] = plan->swapOff[j] + f.numSwaps[j];
++    }
++    for (int k = 0; k < f.num2x2; ++k) {
++        int j = f.idSup[f.row2x2[k]];
++        plan->p2x2Off[j + 1]++;
++    }
++    for (int j = 0; j < f.nSup; ++j) {
++        plan->p2x2Off[j + 1] += plan->p2x2Off[j];
++    }
+     return plan;
+ }
+ 
+ inline std::shared_ptr<const FactorPlan> GetOrBuildPlan(const NcsLdlFactorData& f, int reqThreads, bool deterministic) {
+     const int affMode = (int)GetAffinityPolicy();
+     static std::mutex mtx;
+-    static std::vector<std::shared_ptr<const FactorPlan>> cache;
++    static std::vector<std::shared_ptr<const FactorPlan>> planCache;
++    static std::vector<std::shared_ptr<const SymbolicPlan>> symCache;
++
++    // Fast path 1: exact FactorPlan hit (same factor + unchanged numeric swap/2x2 offsets)
+     {
+         std::lock_guard<std::mutex> lock(mtx);
+-        for (size_t i = 0; i < cache.size(); ++i) {
+-            if (cache[i]->fp.matches(f, reqThreads, deterministic, affMode)) {
+-                auto hit = cache[i];
++        for (size_t i = 0; i < planCache.size(); ++i) {
++            if (planCache[i]->fp.matches(f, reqThreads, deterministic, affMode)) {
++                auto hit = planCache[i];
+                 if (i > 0) {
+-                    cache.erase(cache.begin() + (ptrdiff_t)i);
+-                    cache.insert(cache.begin(), hit);
++                    planCache.erase(planCache.begin() + (ptrdiff_t)i);
++                    planCache.insert(planCache.begin(), hit);
+                 }
+                 return hit;
+             }
+         }
+     }
+-    auto built = BuildFactorPlan(f, reqThreads, deterministic);
++
++    // Fast path 2: SymbolicPlan cache hit (re-Factorize on same sparsity pattern!)
++    const SymbolicFingerprint symFp = SymbolicFingerprint::make(f, reqThreads, deterministic, affMode);
++    std::shared_ptr<const SymbolicPlan> symHit;
+     {
+         std::lock_guard<std::mutex> lock(mtx);
+-        cache.insert(cache.begin(), built);
+-        if (cache.size() > 8) cache.pop_back();
++        for (size_t i = 0; i < symCache.size(); ++i) {
++            if (symCache[i]->fp.equals(symFp)) {
++                symHit = symCache[i];
++                if (i > 0) {
++                    symCache.erase(symCache.begin() + (ptrdiff_t)i);
++                    symCache.insert(symCache.begin(), symHit);
++                }
++                break;
++            }
++        }
++    }
++
++    if (!symHit) {
++        symHit = BuildSymbolicPlan(f, symFp, reqThreads, deterministic);
++        std::lock_guard<std::mutex> lock(mtx);
++        symCache.insert(symCache.begin(), symHit);
++        if (symCache.size() > 8) symCache.pop_back();
++    }
++
++    auto built = BuildNumericPlan(f, std::move(symHit), reqThreads, deterministic, affMode);
++    {
++        std::lock_guard<std::mutex> lock(mtx);
++        planCache.insert(planCache.begin(), built);
++        if (planCache.size() > 8) planCache.pop_back();
+     }
+     return built;
+ }
+@@ -543,12 +670,12 @@ inline Workspace& AcquireWorkspace(std::unique_lock<std::mutex>& outLock) {
+     return tlWs;
+ }
+ 
+-inline void ApplyPullSegments1(int ti, const FactorPlan& plan, const NcsLdlFactorData& f,
++inline void ApplyPullSegments1(int ti, const SymbolicPlan& sp, const NcsLdlFactorData& f,
+                                const double* __restrict sendBuf, double* __restrict yP) noexcept {
+-    const int pBeg = plan.topSupPullPtr[ti];
+-    const int pEnd = plan.topSupPullPtr[ti + 1];
++    const int pBeg = sp.topSupPullPtr[ti];
++    const int pEnd = sp.topSupPullPtr[ti + 1];
+     for (int p = pBeg; p < pEnd; ++p) {
+-        const PullSegment& seg = plan.pullSegs[p];
++        const PullSegment& seg = sp.pullSegs[p];
+         const double* __restrict sPtr = sendBuf + seg.sendRowPos;
+         const int32_t* __restrict rPtr = f.supRowIds + seg.rowPos;
+         const int len = seg.len;
+@@ -561,19 +688,20 @@ inline void ApplyPullSegments1(int ti, const FactorPlan& plan, const NcsLdlFacto
+ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                               const SimdKernels& K,
+                               const double* rhsIn, double* solOut, Workspace& ws) {
++    const SymbolicPlan& sp = *plan.sym;
+     const int n = f.n;
+     const int nOld = f.nOld;
+-    const int T = plan.effThreads;
++    const int T = sp.effThreads;
+     const bool hasScale = (f.hasScale != 0);
+ 
+     ws.yP.ensure((size_t)n);
+     double* __restrict yP = ws.yP.data;
+ 
+-    const bool useTopBuf = (T > 1 && plan.nTopCols > 0 &&
+-                            (plan.deterministic || (size_t)plan.nTopCols <= plan.topBufCapDoubles));
+-    const bool useSendBuf = (T > 1 && plan.deterministic && plan.totalSendRows > 0);
++    const bool useTopBuf = (T > 1 && sp.nTopCols > 0 &&
++                            (sp.deterministic || (size_t)sp.nTopCols <= sp.topBufCapDoubles));
++    const bool useSendBuf = (T > 1 && sp.deterministic && sp.totalSendRows > 0);
+     if (useSendBuf) {
+-        ws.sendBuf.ensure((size_t)plan.totalSendRows + 8);
++        ws.sendBuf.ensure((size_t)sp.totalSendRows + 8);
+     }
+ 
+     if ((int)ws.wPriv.size() < T) ws.wPriv.resize(T);
+@@ -583,29 +711,28 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+             int oldSz = (int)ws.topPriv.size();
+             ws.topPriv.resize(T);
+             for (int t = oldSz; t < T; ++t) {
+-                ws.topPriv[t].ensure((size_t)plan.nTopCols + 8);
++                ws.topPriv[t].ensure((size_t)sp.nTopCols + 8);
+                 std::memset(ws.topPriv[t].data, 0, ws.topPriv[t].cap * sizeof(double));
+             }
+         }
+-        ws.dirtyLo.assign(T, plan.nTopCols);
++        ws.dirtyLo.assign(T, sp.nTopCols);
+         ws.dirtyHi.assign(T, -1);
+     }
+ 
+     for (int t = 0; t < T; ++t) {
+-        ws.wPriv[t].ensure((size_t)plan.maxSupSize + 8);
+-        ws.uPriv[t].ensure((size_t)std::max(1, plan.maxRowsRest) + 8);
+-        if (useTopBuf && ws.topPriv[t].cap < (size_t)plan.nTopCols + 8) {
+-            ws.topPriv[t].ensure((size_t)plan.nTopCols + 8);
++        ws.wPriv[t].ensure((size_t)sp.maxSupSize + 8);
++        ws.uPriv[t].ensure((size_t)std::max(1, sp.maxRowsRest) + 8);
++        if (useTopBuf && ws.topPriv[t].cap < (size_t)sp.nTopCols + 8) {
++            ws.topPriv[t].ensure((size_t)sp.nTopCols + 8);
+             std::memset(ws.topPriv[t].data, 0, ws.topPriv[t].cap * sizeof(double));
+         }
+     }
+ 
+-    const int32_t* __restrict inGather = plan.inGatherIdx.data();
+-    const double* __restrict pScale = hasScale ? plan.permScale.data() : nullptr;
++    const int32_t* __restrict inGather = sp.inGatherIdx.data();
+     const int32_t* __restrict swapOff = plan.swapOff.data();
+     const int32_t* __restrict p2x2Off = plan.p2x2Off.data();
+-    const int32_t* __restrict colToTop = plan.nTopCols > 0 ? plan.colToTop.data() : nullptr;
+-    const int32_t* __restrict topToCol = plan.nTopCols > 0 ? plan.topToCol.data() : nullptr;
++    const int32_t* __restrict colToTop = sp.nTopCols > 0 ? sp.colToTop.data() : nullptr;
++    const int32_t* __restrict topToCol = sp.nTopCols > 0 ? sp.topToCol.data() : nullptr;
+ 
+     if (T == 1) {
+         double* __restrict w = ws.wPriv[0].data;
+@@ -615,7 +742,7 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+         if (!hasScale) {
+             for (int p = 0; p < n; ++p) yP[p] = rhsIn[inGather[p]];
+         } else {
+-            for (int p = 0; p < n; ++p) yP[p] = rhsIn[inGather[p]] * pScale[p];
++            for (int p = 0; p < n; ++p) yP[p] = rhsIn[inGather[p]] * f.rhsScale[f.permInv[p]];
+         }
+ 
+         for (int j = 0; j < f.nSup; ++j) {
+@@ -687,7 +814,7 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+             }
+         }
+ 
+-        if (plan.identityOldToNew) {
++        if (sp.identityOldToNew) {
+             if (!hasScale) {
+                 for (int i = 0; i < n; ++i) solOut[i] = yP[f.perm[i]];
+             } else {
+@@ -703,10 +830,10 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+     }
+ 
+     ws.barrier.reset(T);
+-    const size_t nDynPhases = plan.fwdTopLevels.size() + plan.bwdTopLevels.size() + 2;
++    const size_t nDynPhases = sp.fwdTopLevels.size() + sp.bwdTopLevels.size() + 2;
+     ws.ensureDynCursors(nDynPhases);
+ 
+-    GetSpinPool().parallelRun(T, plan.cpuMap, [&](int tid, int numT) {
++    GetSpinPool().parallelRun(T, sp.cpuMap, [&](int tid, int numT) {
+         int barPhase = 0;
+         size_t dynIdx = 0;
+         double* __restrict w = ws.wPriv[tid].data;
+@@ -714,7 +841,7 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+         double* __restrict topBuf = useTopBuf ? ws.topPriv[tid].data : nullptr;
+         double* __restrict sendBuf = useSendBuf ? ws.sendBuf.data : nullptr;
+ 
+-        // Steps 0 + 1 + 2: Fused gather + scale + permute with portable software prefetch
++        // Steps 0 + 1 + 2: Fused gather + scale + permute (reads rhsScale[permInv[p]] directly, zero permScale alloc)
+         {
+             const int chunk = (n + numT - 1) / numT;
+             const int pBeg = std::min(n, tid * chunk);
+@@ -725,18 +852,23 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                     yP[p] = rhsIn[inGather[p]];
+                 }
+             } else {
++                const int32_t* __restrict pInv = f.permInv;
++                const double* __restrict rScale = f.rhsScale;
+                 for (int p = pBeg; p < pEnd; ++p) {
+-                    if (p + 24 < pEnd) PrefetchReadT0(&rhsIn[inGather[p + 24]]);
+-                    yP[p] = rhsIn[inGather[p]] * pScale[p];
++                    if (p + 24 < pEnd) {
++                        PrefetchReadT0(&rhsIn[inGather[p + 24]]);
++                        PrefetchReadT0(&rScale[pInv[p + 24]]);
++                    }
++                    yP[p] = rhsIn[inGather[p]] * rScale[pInv[p]];
+                 }
+             }
+         }
+         ws.barrier.wait(barPhase);
+ 
+         // Step 3a: Bottom Independent Subtrees (Forward)
+-        if (!plan.threadSubtrees.empty()) {
+-            const auto& myTrees = plan.threadSubtrees[tid];
+-            int myDirtyLo = plan.nTopCols, myDirtyHi = -1;
++        if (!sp.threadSubtrees.empty()) {
++            const auto& myTrees = sp.threadSubtrees[tid];
++            int myDirtyLo = sp.nTopCols, myDirtyHi = -1;
+ 
+             for (const SubtreeRange& st : myTrees) {
+                 const int colHi = st.colHi;
+@@ -753,7 +885,7 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                         const double x0 = curX[0] * f.diagInv[bj];
+                         curX[0] = x0;
+                         if (lda > 1 && x0 != 0.0) {
+-                            if (plan.nTopCols == 0 || rowIds[lda - 1] < colHi) {
++                            if (sp.nTopCols == 0 || rowIds[lda - 1] < colHi) {
+                                 for (int r = 1; r < lda; ++r) yP[rowIds[r]] -= panel[r] * x0;
+                             } else if (useTopBuf) {
+                                 int r = 1;
+@@ -786,7 +918,7 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                         curX[j2 + 1] += q * w[j2];
+                     }
+                     if (lda > m) {
+-                        if (plan.nTopCols == 0 || rowIds[lda - 1] < colHi) {
++                        if (sp.nTopCols == 0 || rowIds[lda - 1] < colHi) {
+                             K.l21GemvScatter1[0](m, lda, m, lda, panel, curX, rowIds, yP, 0, nullptr, nullptr, myDirtyLo, myDirtyHi);
+                         } else if (useTopBuf) {
+                             K.l21GemvScatter1[1](m, lda, m, lda, panel, curX, rowIds, yP, colHi, colToTop, topBuf, myDirtyLo, myDirtyHi);
+@@ -804,7 +936,7 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+             ws.barrier.wait(barPhase);
+ 
+             if (useTopBuf) {
+-                const int nTop = plan.nTopCols;
++                const int nTop = sp.nTopCols;
+                 const int chunk = (nTop + numT - 1) / numT;
+                 const int tcBeg = std::min(nTop, tid * chunk);
+                 const int tcEnd = std::min(nTop, (tid + 1) * chunk);
+@@ -832,7 +964,7 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+ 
+         // Step 3b: Top Tree Forward Solve
+         int dummyLo = 0, dummyHi = -1;
+-        for (const TopLevelGroup& grp : plan.fwdTopLevels) {
++        for (const TopLevelGroup& grp : sp.fwdTopLevels) {
+             if (!grp.smallNodes.empty()) {
+                 const int nSmall = (int)grp.smallNodes.size();
+                 auto& cursor = ws.dynCursors[dynIdx++].val;
+@@ -847,7 +979,7 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                         const double* panel = f.values + f.valPtr[j];
+                         double* curX = yP + bj;
+ 
+-                        if (useSendBuf) ApplyPullSegments1(grp.smallTopIdx[0], plan, f, sendBuf, yP);
++                        if (useSendBuf) ApplyPullSegments1(grp.smallTopIdx[0], sp, f, sendBuf, yP);
+                         for (int s = swapOff[j]; s < swapOff[j + 1]; ++s) std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
+                         std::memcpy(w, curX, (size_t)m * sizeof(double));
+                         if (m > 1) K.unitLowerTrsv1(m, panel, lda, w);
+@@ -875,7 +1007,7 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                         const double* panel = f.values + f.valPtr[j];
+                         double* curX = yP + bj;
+ 
+-                        if (useSendBuf) ApplyPullSegments1(grp.smallTopIdx[idx], plan, f, sendBuf, yP);
++                        if (useSendBuf) ApplyPullSegments1(grp.smallTopIdx[idx], sp, f, sendBuf, yP);
+                         for (int s = swapOff[j]; s < swapOff[j + 1]; ++s) std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
+                         std::memcpy(w, curX, (size_t)m * sizeof(double));
+                         if (m > 1) K.unitLowerTrsv1(m, panel, lda, w);
+@@ -887,7 +1019,7 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                             curX[j2 + 1] += q * w[j2];
+                         }
+                         if (lda > m) {
+-                            if (plan.deterministic) {
++                            if (sp.deterministic) {
+                                 K.l21GemvToBuf1(m, lda, panel, curX, sendBuf + grp.smallSendOff[idx]);
+                             } else {
+                                 K.l21GemvScatter1[3](m, lda, m, lda, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
+@@ -898,18 +1030,18 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                 ws.barrier.wait(barPhase);
+             }
+ 
+-            for (size_t bi = 0; bi < grp.bigNodes.size(); ++bi) {
+-                const int j = grp.bigNodes[bi];
+-                const int bj = f.supColStart[j];
+-                const int m = f.supColStart[j + 1] - bj;
+-                const int rowStart = f.supRowPtr[j];
+-                const int lda = f.supRowPtr[j + 1] - rowStart;
+-                const int32_t* rowIds = f.supRowIds + rowStart;
+-                const double* panel = f.values + f.valPtr[j];
+-                double* curX = yP + bj;
++            if (!grp.bigNodes.empty()) {
++                const size_t nBig = grp.bigNodes.size();
++                // Phase A: Solve diagonal L22 TRSV of all independent bigNodes at this level IN PARALLEL (1 barrier total)
++                for (size_t bi = (size_t)tid; bi < nBig; bi += (size_t)numT) {
++                    const int j = grp.bigNodes[bi];
++                    const int bj = f.supColStart[j];
++                    const int m = f.supColStart[j + 1] - bj;
++                    const int lda = f.supRowPtr[j + 1] - f.supRowPtr[j];
++                    const double* panel = f.values + f.valPtr[j];
++                    double* curX = yP + bj;
+ 
+-                if (tid == 0) {
+-                    if (useSendBuf) ApplyPullSegments1(grp.bigTopIdx[bi], plan, f, sendBuf, yP);
++                    if (useSendBuf) ApplyPullSegments1(grp.bigTopIdx[bi], sp, f, sendBuf, yP);
+                     for (int s = swapOff[j]; s < swapOff[j + 1]; ++s) std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
+                     std::memcpy(w, curX, (size_t)m * sizeof(double));
+                     if (m > 1) K.unitLowerTrsv1(m, panel, lda, w);
+@@ -923,23 +1055,33 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                 }
+                 ws.barrier.wait(barPhase);
+ 
+-                if (lda > m) {
+-                    const int rTotal = lda - m;
+-                    const int nBlocks = (rTotal + 63) / 64;
+-                    const int bPerT = (nBlocks + numT - 1) / numT;
+-                    const int rBeg = m + std::min(rTotal, tid * bPerT * 64);
+-                    const int rEnd = m + std::min(rTotal, (tid + 1) * bPerT * 64);
+-                    if (rBeg < rEnd) {
+-                        K.l21GemvScatter1[0](m, lda, rBeg, rEnd, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
++                // Phase B: Cooperative balanced L21 scatter per bigNode (zero idle-thread ceiling bug, bit-exact deterministic)
++                for (size_t bi = 0; bi < nBig; ++bi) {
++                    const int j = grp.bigNodes[bi];
++                    const int bj = f.supColStart[j];
++                    const int m = f.supColStart[j + 1] - bj;
++                    const int rowStart = f.supRowPtr[j];
++                    const int lda = f.supRowPtr[j + 1] - rowStart;
++                    if (lda > m) {
++                        const int32_t* rowIds = f.supRowIds + rowStart;
++                        const double* panel = f.values + f.valPtr[j];
++                        double* curX = yP + bj;
++                        int rBeg = 0, rEnd = 0;
++                        SplitBlockRange(lda - m, 64, tid, numT, m, rBeg, rEnd);
++                        if (rBeg < rEnd) {
++                            K.l21GemvScatter1[0](m, lda, rBeg, rEnd, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
++                        }
++                        ws.barrier.wait(barPhase);
+                     }
+-                    ws.barrier.wait(barPhase);
+                 }
+             }
+         }
+ 
+         // Step 4a: Top Tree Backward Solve
+-        for (const TopLevelGroup& grp : plan.bwdTopLevels) {
+-            for (int j : grp.bigNodes) {
++        for (const TopLevelGroup& grp : sp.bwdTopLevels) {
++            const int nBig = (int)grp.bigNodes.size();
++            if (nBig == 1) {
++                const int j = grp.bigNodes[0];
+                 const int bj = f.supColStart[j];
+                 const int m = f.supColStart[j + 1] - bj;
+                 const int rowStart = f.supRowPtr[j];
+@@ -949,11 +1091,8 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                 double* curX = yP + bj;
+ 
+                 if (lda > m) {
+-                    const int rTotal = lda - m;
+-                    const int nBlocks = (rTotal + 31) / 32;
+-                    const int bPerT = (nBlocks + numT - 1) / numT;
+-                    const int rBeg = m + std::min(rTotal, tid * bPerT * 32);
+-                    const int rEnd = m + std::min(rTotal, (tid + 1) * bPerT * 32);
++                    int rBeg = 0, rEnd = 0;
++                    SplitBlockRange(lda - m, 32, tid, numT, m, rBeg, rEnd);
+                     if (rBeg < rEnd) {
+                         K.l21TransGatherGemv1(m, lda, rBeg, rEnd, panel, rowIds, yP, uBuf, w);
+                     } else {
+@@ -989,6 +1128,92 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                     }
+                     ws.barrier.wait(barPhase);
+                 }
++            } else if (nBig >= numT) {
++                // Enough bigNodes to give each thread whole independent bigNodes (1 barrier total!)
++                for (int bi = tid; bi < nBig; bi += numT) {
++                    const int j = grp.bigNodes[bi];
++                    const int bj = f.supColStart[j];
++                    const int m = f.supColStart[j + 1] - bj;
++                    const int rowStart = f.supRowPtr[j];
++                    const int lda = f.supRowPtr[j + 1] - rowStart;
++                    const int32_t* rowIds = f.supRowIds + rowStart;
++                    const double* panel = f.values + f.valPtr[j];
++                    double* curX = yP + bj;
++
++                    if (lda > m) {
++                        K.l21TransGatherGemv1(m, lda, m, lda, panel, rowIds, yP, uBuf, w);
++                        for (int i = 0; i < m; ++i) curX[i] -= f.diagInv[bj + i] * w[i];
++                        for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
++                            const int j2 = f.row2x2[k] - bj;
++                            const double q = f.q2x2[k];
++                            curX[j2] -= q * w[j2 + 1];
++                            curX[j2 + 1] -= q * w[j2];
++                        }
++                    }
++                    if (m > 1) K.unitLowerTransTrsv1(m, panel, lda, curX);
++                    for (int s = swapOff[j + 1] - 1; s >= swapOff[j]; --s) {
++                        std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
++                    }
++                }
++                ws.barrier.wait(barPhase);
++            } else if (nBig >= 2) {
++                // Partition numT threads into nBig disjoint deterministic teams:
++                // 2 barriers total for ALL nBig nodes instead of 2*nBig, with parallel w-reduction & L22^T TRSV!
++                const int base = numT / nBig;
++                const int rem = numT % nBig;
++                const int splitT = rem * (base + 1);
++                int myBi, tBeg, lnumT;
++                if (tid < splitT) {
++                    myBi = tid / (base + 1);
++                    tBeg = myBi * (base + 1);
++                    lnumT = base + 1;
++                } else {
++                    myBi = rem + (tid - splitT) / base;
++                    tBeg = splitT + (myBi - rem) * base;
++                    lnumT = base;
++                }
++                const int ltid = tid - tBeg;
++                const int j = grp.bigNodes[myBi];
++                const int bj = f.supColStart[j];
++                const int m = f.supColStart[j + 1] - bj;
++                const int rowStart = f.supRowPtr[j];
++                const int lda = f.supRowPtr[j + 1] - rowStart;
++                const int32_t* rowIds = f.supRowIds + rowStart;
++                const double* panel = f.values + f.valPtr[j];
++                double* curX = yP + bj;
++
++                if (lda > m) {
++                    int rBeg = 0, rEnd = 0;
++                    SplitBlockRange(lda - m, 32, ltid, lnumT, m, rBeg, rEnd);
++                    if (rBeg < rEnd) {
++                        K.l21TransGatherGemv1(m, lda, rBeg, rEnd, panel, rowIds, yP, uBuf, w);
++                    } else {
++                        std::memset(w, 0, (size_t)m * sizeof(double));
++                    }
++                }
++                ws.barrier.wait(barPhase);
++
++                if (ltid == 0) {
++                    if (lda > m) {
++                        double* w0 = ws.wPriv[tBeg].data;
++                        for (int t = tBeg + 1; t < tBeg + lnumT; ++t) {
++                            const double* wt = ws.wPriv[t].data;
++                            for (int i = 0; i < m; ++i) w0[i] += wt[i];
++                        }
++                        for (int i = 0; i < m; ++i) curX[i] -= f.diagInv[bj + i] * w0[i];
++                        for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
++                            const int j2 = f.row2x2[k] - bj;
++                            const double q = f.q2x2[k];
++                            curX[j2] -= q * w0[j2 + 1];
++                            curX[j2 + 1] -= q * w0[j2];
++                        }
++                    }
++                    if (m > 1) K.unitLowerTransTrsv1(m, panel, lda, curX);
++                    for (int s = swapOff[j + 1] - 1; s >= swapOff[j]; --s) {
++                        std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
++                    }
++                }
++                ws.barrier.wait(barPhase);
+             }
+ 
+             if (!grp.smallNodes.empty()) {
+@@ -1026,8 +1251,8 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+         }
+ 
+         // Step 4b: Bottom Independent Subtrees Backward Solve
+-        if (!plan.threadSubtrees.empty()) {
+-            const auto& myTrees = plan.threadSubtrees[tid];
++        if (!sp.threadSubtrees.empty()) {
++            const auto& myTrees = sp.threadSubtrees[tid];
+             for (int ti = (int)myTrees.size() - 1; ti >= 0; --ti) {
+                 const SubtreeRange& st = myTrees[ti];
+                 for (int j = st.supHi; j >= st.supLo; --j) {
+@@ -1068,7 +1293,7 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+         }
+ 
+         // Steps 5 + 6 + 7: Fused unpermute + unscale + expand with portable software prefetch
+-        if (plan.identityOldToNew) {
++        if (sp.identityOldToNew) {
+             const int chunk = (n + numT - 1) / numT;
+             const int iBeg = std::min(n, tid * chunk);
+             const int iEnd = std::min(n, (tid + 1) * chunk);
+@@ -1098,19 +1323,20 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& plan,
+                                   const SimdKernels& K,
+                                   const double* rhsIn, double* solOut, int nRhs, Workspace& ws) {
++    const SymbolicPlan& sp = *plan.sym;
+     const int n = f.n;
+     const int nOld = f.nOld;
+-    const int T = plan.effThreads;
++    const int T = sp.effThreads;
+     const bool hasScale = (f.hasScale != 0);
+ 
+     ws.yP.ensure((size_t)n * nRhs);
+     double* __restrict yP = ws.yP.data;
+ 
+-    const bool useTopBuf = (T > 1 && plan.nTopCols > 0 &&
+-                            (plan.deterministic || (size_t)plan.nTopCols * nRhs <= plan.topBufCapDoubles));
+-    const bool useSendBuf = (T > 1 && plan.deterministic && plan.totalSendRows > 0);
++    const bool useTopBuf = (T > 1 && sp.nTopCols > 0 &&
++                            (sp.deterministic || (size_t)sp.nTopCols * nRhs <= sp.topBufCapDoubles));
++    const bool useSendBuf = (T > 1 && sp.deterministic && sp.totalSendRows > 0);
+     if (useSendBuf) {
+-        ws.sendBuf.ensure((size_t)plan.totalSendRows * nRhs + 8);
++        ws.sendBuf.ensure((size_t)sp.totalSendRows * nRhs + 8);
+     }
+ 
+     if ((int)ws.wPriv.size() < T) ws.wPriv.resize(T);
+@@ -1120,30 +1346,29 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
+             int oldSz = (int)ws.topPriv.size();
+             ws.topPriv.resize(T);
+             for (int t = oldSz; t < T; ++t) {
+-                ws.topPriv[t].ensure((size_t)plan.nTopCols * nRhs + 8);
++                ws.topPriv[t].ensure((size_t)sp.nTopCols * nRhs + 8);
+                 std::memset(ws.topPriv[t].data, 0, ws.topPriv[t].cap * sizeof(double));
+             }
+         }
+-        ws.dirtyLo.assign(T, plan.nTopCols);
++        ws.dirtyLo.assign(T, sp.nTopCols);
+         ws.dirtyHi.assign(T, -1);
+     }
+ 
+     for (int t = 0; t < T; ++t) {
+-        ws.wPriv[t].ensure((size_t)plan.maxSupSize * nRhs + 8);
+-        ws.uPriv[t].ensure((size_t)std::max(1, plan.maxRowsRest) * nRhs + 8);
+-        if (useTopBuf && ws.topPriv[t].cap < (size_t)plan.nTopCols * nRhs + 8) {
+-            ws.topPriv[t].ensure((size_t)plan.nTopCols * nRhs + 8);
++        ws.wPriv[t].ensure((size_t)sp.maxSupSize * nRhs + 8);
++        ws.uPriv[t].ensure((size_t)std::max(1, sp.maxRowsRest) * nRhs + 8);
++        if (useTopBuf && ws.topPriv[t].cap < (size_t)sp.nTopCols * nRhs + 8) {
++            ws.topPriv[t].ensure((size_t)sp.nTopCols * nRhs + 8);
+             std::memset(ws.topPriv[t].data, 0, ws.topPriv[t].cap * sizeof(double));
+         }
+     }
+ 
+-    const int32_t* __restrict inGather = plan.inGatherIdx.data();
+-    const double* __restrict pScale = hasScale ? plan.permScale.data() : nullptr;
++    const int32_t* __restrict inGather = sp.inGatherIdx.data();
+     const int32_t* __restrict swapOff = plan.swapOff.data();
+     const int32_t* __restrict p2x2Off = plan.p2x2Off.data();
+-    const int32_t* __restrict colToTop = plan.nTopCols > 0 ? plan.colToTop.data() : nullptr;
+-    const int32_t* __restrict topToCol = plan.nTopCols > 0 ? plan.topToCol.data() : nullptr;
+-    const PullSegment* __restrict pullSegs = plan.pullSegs.data();
++    const int32_t* __restrict colToTop = sp.nTopCols > 0 ? sp.colToTop.data() : nullptr;
++    const int32_t* __restrict topToCol = sp.nTopCols > 0 ? sp.topToCol.data() : nullptr;
++    const PullSegment* __restrict pullSegs = sp.pullSegs.data();
+ 
+     if (T == 1) {
+         double* __restrict w = ws.wPriv[0].data;
+@@ -1156,7 +1381,7 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
+             if (!hasScale) {
+                 for (int c = 0; c < nRhs; ++c) dst[c] = rhsIn[(size_t)c * nOld + iOld];
+             } else {
+-                const double sc = pScale[p];
++                const double sc = f.rhsScale[f.permInv[p]];
+                 for (int c = 0; c < nRhs; ++c) dst[c] = rhsIn[(size_t)c * nOld + iOld] * sc;
+             }
+         }
+@@ -1209,10 +1434,10 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
+     }
+ 
+     ws.barrier.reset(T);
+-    const size_t nDynPhases = plan.fwdTopLevels.size() + plan.bwdTopLevels.size() + 2;
++    const size_t nDynPhases = sp.fwdTopLevels.size() + sp.bwdTopLevels.size() + 2;
+     ws.ensureDynCursors(nDynPhases);
+ 
+-    GetSpinPool().parallelRun(T, plan.cpuMap, [&](int tid, int numT) {
++    GetSpinPool().parallelRun(T, sp.cpuMap, [&](int tid, int numT) {
+         int barPhase = 0;
+         size_t dynIdx = 0;
+         double* __restrict w = ws.wPriv[tid].data;
+@@ -1230,16 +1455,16 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
+                 if (!hasScale) {
+                     for (int c = 0; c < nRhs; ++c) dst[c] = rhsIn[(size_t)c * nOld + iOld];
+                 } else {
+-                    const double sc = pScale[p];
++                    const double sc = f.rhsScale[f.permInv[p]];
+                     for (int c = 0; c < nRhs; ++c) dst[c] = rhsIn[(size_t)c * nOld + iOld] * sc;
+                 }
+             }
+         }
+         ws.barrier.wait(barPhase);
+ 
+-        if (!plan.threadSubtrees.empty()) {
+-            const auto& myTrees = plan.threadSubtrees[tid];
+-            int myDirtyLo = plan.nTopCols, myDirtyHi = -1;
++        if (!sp.threadSubtrees.empty()) {
++            const auto& myTrees = sp.threadSubtrees[tid];
++            int myDirtyLo = sp.nTopCols, myDirtyHi = -1;
+ 
+             for (const SubtreeRange& st : myTrees) {
+                 const int colHi = st.colHi;
+@@ -1254,7 +1479,7 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
+ 
+                     K.forwardDiagMulti(bj, m, lda, nRhs, f, panel, swapOff[j], swapOff[j + 1], p2x2Off[j], p2x2Off[j + 1], curX, w);
+                     if (lda > m) {
+-                        if (plan.nTopCols == 0 || rowIds[lda - 1] < colHi) {
++                        if (sp.nTopCols == 0 || rowIds[lda - 1] < colHi) {
+                             K.l21GemmScatterMulti[0](m, lda, m, lda, nRhs, panel, curX, rowIds, yP, 0, nullptr, nullptr, myDirtyLo, myDirtyHi);
+                         } else if (useTopBuf) {
+                             K.l21GemmScatterMulti[1](m, lda, m, lda, nRhs, panel, curX, rowIds, yP, colHi, colToTop, topBuf, myDirtyLo, myDirtyHi);
+@@ -1272,7 +1497,7 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
+             ws.barrier.wait(barPhase);
+ 
+             if (useTopBuf) {
+-                const int nTop = plan.nTopCols;
++                const int nTop = sp.nTopCols;
+                 const int chunk = (nTop + numT - 1) / numT;
+                 const int tcBeg = std::min(nTop, tid * chunk);
+                 const int tcEnd = std::min(nTop, (tid + 1) * chunk);
+@@ -1300,7 +1525,7 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
+         }
+ 
+         int dummyLo = 0, dummyHi = -1;
+-        for (const TopLevelGroup& grp : plan.fwdTopLevels) {
++        for (const TopLevelGroup& grp : sp.fwdTopLevels) {
+             if (!grp.smallNodes.empty()) {
+                 const int nSmall = (int)grp.smallNodes.size();
+                 auto& cursor = ws.dynCursors[dynIdx++].val;
+@@ -1317,7 +1542,7 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
+ 
+                         if (useSendBuf) {
+                             const int ti = grp.smallTopIdx[0];
+-                            K.applyPullMulti(plan.topSupPullPtr[ti], plan.topSupPullPtr[ti + 1], nRhs, pullSegs, f.supRowIds, sendBuf, yP);
++                            K.applyPullMulti(sp.topSupPullPtr[ti], sp.topSupPullPtr[ti + 1], nRhs, pullSegs, f.supRowIds, sendBuf, yP);
+                         }
+                         K.forwardDiagMulti(bj, m, lda, nRhs, f, panel, swapOff[j], swapOff[j + 1], p2x2Off[j], p2x2Off[j + 1], curX, w);
+                         if (lda > m) {
+@@ -1339,11 +1564,11 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
+ 
+                         if (useSendBuf) {
+                             const int ti = grp.smallTopIdx[idx];
+-                            K.applyPullMulti(plan.topSupPullPtr[ti], plan.topSupPullPtr[ti + 1], nRhs, pullSegs, f.supRowIds, sendBuf, yP);
++                            K.applyPullMulti(sp.topSupPullPtr[ti], sp.topSupPullPtr[ti + 1], nRhs, pullSegs, f.supRowIds, sendBuf, yP);
+                         }
+                         K.forwardDiagMulti(bj, m, lda, nRhs, f, panel, swapOff[j], swapOff[j + 1], p2x2Off[j], p2x2Off[j + 1], curX, w);
+                         if (lda > m) {
+-                            if (plan.deterministic) {
++                            if (sp.deterministic) {
+                                 K.l21GemmToBufMulti(m, lda, nRhs, panel, curX, sendBuf + (size_t)grp.smallSendOff[idx] * nRhs);
+                             } else {
+                                 K.l21GemmScatterMulti[3](m, lda, m, lda, nRhs, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
+@@ -1353,40 +1578,51 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
+                 }
+                 ws.barrier.wait(barPhase);
+             }
+-            for (size_t bi = 0; bi < grp.bigNodes.size(); ++bi) {
+-                const int j = grp.bigNodes[bi];
+-                const int bj = f.supColStart[j];
+-                const int m = f.supColStart[j + 1] - bj;
+-                const int rowStart = f.supRowPtr[j];
+-                const int lda = f.supRowPtr[j + 1] - rowStart;
+-                const int32_t* rowIds = f.supRowIds + rowStart;
+-                const double* panel = f.values + f.valPtr[j];
+-                double* curX = yP + (size_t)bj * nRhs;
+ 
+-                if (tid == 0) {
++            if (!grp.bigNodes.empty()) {
++                const size_t nBig = grp.bigNodes.size();
++                // Parallel diagonal TRSM across all independent bigNodes at this level
++                for (size_t bi = (size_t)tid; bi < nBig; bi += (size_t)numT) {
++                    const int j = grp.bigNodes[bi];
++                    const int bj = f.supColStart[j];
++                    const int m = f.supColStart[j + 1] - bj;
++                    const int lda = f.supRowPtr[j + 1] - f.supRowPtr[j];
++                    const double* panel = f.values + f.valPtr[j];
++                    double* curX = yP + (size_t)bj * nRhs;
++
+                     if (useSendBuf) {
+                         const int ti = grp.bigTopIdx[bi];
+-                        K.applyPullMulti(plan.topSupPullPtr[ti], plan.topSupPullPtr[ti + 1], nRhs, pullSegs, f.supRowIds, sendBuf, yP);
++                        K.applyPullMulti(sp.topSupPullPtr[ti], sp.topSupPullPtr[ti + 1], nRhs, pullSegs, f.supRowIds, sendBuf, yP);
+                     }
+                     K.forwardDiagMulti(bj, m, lda, nRhs, f, panel, swapOff[j], swapOff[j + 1], p2x2Off[j], p2x2Off[j + 1], curX, w);
+                 }
+                 ws.barrier.wait(barPhase);
+-                if (lda > m) {
+-                    const int rTotal = lda - m;
+-                    const int nBlocks = (rTotal + 15) / 16;
+-                    const int bPerT = (nBlocks + numT - 1) / numT;
+-                    const int rBeg = m + std::min(rTotal, tid * bPerT * 16);
+-                    const int rEnd = m + std::min(rTotal, (tid + 1) * bPerT * 16);
+-                    if (rBeg < rEnd) {
+-                        K.l21GemmScatterMulti[0](m, lda, rBeg, rEnd, nRhs, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
++
++                for (size_t bi = 0; bi < nBig; ++bi) {
++                    const int j = grp.bigNodes[bi];
++                    const int bj = f.supColStart[j];
++                    const int m = f.supColStart[j + 1] - bj;
++                    const int rowStart = f.supRowPtr[j];
++                    const int lda = f.supRowPtr[j + 1] - rowStart;
++                    if (lda > m) {
++                        const int32_t* rowIds = f.supRowIds + rowStart;
++                        const double* panel = f.values + f.valPtr[j];
++                        double* curX = yP + (size_t)bj * nRhs;
++                        int rBeg = 0, rEnd = 0;
++                        SplitBlockRange(lda - m, 16, tid, numT, m, rBeg, rEnd);
++                        if (rBeg < rEnd) {
++                            K.l21GemmScatterMulti[0](m, lda, rBeg, rEnd, nRhs, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
++                        }
++                        ws.barrier.wait(barPhase);
+                     }
+-                    ws.barrier.wait(barPhase);
+                 }
+             }
+         }
+ 
+-        for (const TopLevelGroup& grp : plan.bwdTopLevels) {
+-            for (int j : grp.bigNodes) {
++        for (const TopLevelGroup& grp : sp.bwdTopLevels) {
++            const int nBig = (int)grp.bigNodes.size();
++            if (nBig == 1) {
++                const int j = grp.bigNodes[0];
+                 const int bj = f.supColStart[j];
+                 const int m = f.supColStart[j + 1] - bj;
+                 const int rowStart = f.supRowPtr[j];
+@@ -1396,11 +1632,8 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
+                 double* curX = yP + (size_t)bj * nRhs;
+ 
+                 if (lda > m) {
+-                    const int rTotal = lda - m;
+-                    const int nBlocks = (rTotal + 15) / 16;
+-                    const int bPerT = (nBlocks + numT - 1) / numT;
+-                    const int rBeg = m + std::min(rTotal, tid * bPerT * 16);
+-                    const int rEnd = m + std::min(rTotal, (tid + 1) * bPerT * 16);
++                    int rBeg = 0, rEnd = 0;
++                    SplitBlockRange(lda - m, 16, tid, numT, m, rBeg, rEnd);
+                     if (rBeg < rEnd) {
+                         K.l21TransGatherGemmMulti(m, lda, rBeg, rEnd, nRhs, panel, rowIds, yP, uBuf, w);
+                     } else {
+@@ -1423,7 +1656,74 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
+                     }
+                     ws.barrier.wait(barPhase);
+                 }
++            } else if (nBig >= numT) {
++                for (int bi = tid; bi < nBig; bi += numT) {
++                    const int j = grp.bigNodes[bi];
++                    const int bj = f.supColStart[j];
++                    const int m = f.supColStart[j + 1] - bj;
++                    const int rowStart = f.supRowPtr[j];
++                    const int lda = f.supRowPtr[j + 1] - rowStart;
++                    const int32_t* rowIds = f.supRowIds + rowStart;
++                    const double* panel = f.values + f.valPtr[j];
++                    double* curX = yP + (size_t)bj * nRhs;
++
++                    if (lda > m) {
++                        K.l21TransGatherGemmMulti(m, lda, m, lda, nRhs, panel, rowIds, yP, uBuf, w);
++                    }
++                    K.backwardDiagMulti(bj, m, lda, nRhs, lda > m, f, panel, swapOff[j], swapOff[j + 1], p2x2Off[j], p2x2Off[j + 1], curX, w);
++                }
++                ws.barrier.wait(barPhase);
++            } else if (nBig >= 2) {
++                const int base = numT / nBig;
++                const int rem = numT % nBig;
++                const int splitT = rem * (base + 1);
++                int myBi, tBeg, lnumT;
++                if (tid < splitT) {
++                    myBi = tid / (base + 1);
++                    tBeg = myBi * (base + 1);
++                    lnumT = base + 1;
++                } else {
++                    myBi = rem + (tid - splitT) / base;
++                    tBeg = splitT + (myBi - rem) * base;
++                    lnumT = base;
++                }
++                const int ltid = tid - tBeg;
++                const int j = grp.bigNodes[myBi];
++                const int bj = f.supColStart[j];
++                const int m = f.supColStart[j + 1] - bj;
++                const int rowStart = f.supRowPtr[j];
++                const int lda = f.supRowPtr[j + 1] - rowStart;
++                const int32_t* rowIds = f.supRowIds + rowStart;
++                const double* panel = f.values + f.valPtr[j];
++                double* curX = yP + (size_t)bj * nRhs;
++
++                if (lda > m) {
++                    int rBeg = 0, rEnd = 0;
++                    SplitBlockRange(lda - m, 16, ltid, lnumT, m, rBeg, rEnd);
++                    if (rBeg < rEnd) {
++                        K.l21TransGatherGemmMulti(m, lda, rBeg, rEnd, nRhs, panel, rowIds, yP, uBuf, w);
++                    } else {
++                        std::memset(w, 0, (size_t)m * nRhs * sizeof(double));
++                    }
++                }
++                ws.barrier.wait(barPhase);
++
++                if (ltid == 0) {
++                    if (lda > m) {
++                        double* w0 = ws.wPriv[tBeg].data;
++                        const size_t len = (size_t)m * nRhs;
++                        for (int t = tBeg + 1; t < tBeg + lnumT; ++t) {
++                            const double* wt = ws.wPriv[t].data;
++                            for (size_t i = 0; i < len; ++i) w0[i] += wt[i];
++                        }
++                        K.backwardDiagMulti(bj, m, lda, nRhs, true, f, panel, swapOff[j], swapOff[j + 1], p2x2Off[j], p2x2Off[j + 1], curX, w0);
++                    } else {
++                        K.backwardDiagMulti(bj, m, lda, nRhs, false, f, panel, swapOff[j], swapOff[j + 1], p2x2Off[j], p2x2Off[j + 1], curX, nullptr);
++                    }
++                }
++                ws.barrier.wait(barPhase);
+             }
++
+             if (!grp.smallNodes.empty()) {
+                 const int nSmall = (int)grp.smallNodes.size();
+                 auto& cursor = ws.dynCursors[dynIdx++].val;
+@@ -1448,8 +1748,8 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
+             }
+         }
+ 
+-        if (!plan.threadSubtrees.empty()) {
+-            const auto& myTrees = plan.threadSubtrees[tid];
++        if (!sp.threadSubtrees.empty()) {
++            const auto& myTrees = sp.threadSubtrees[tid];
+             for (int ti = (int)myTrees.size() - 1; ti >= 0; --ti) {
+                 const SubtreeRange& st = myTrees[ti];
+                 for (int j = st.supHi; j >= st.supLo; --j) {
