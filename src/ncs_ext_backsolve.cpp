@@ -12,7 +12,7 @@
 
 // Note: Per NCSolver 3.7.3+ ABI contract, NcsLdlBackSolveContext offset +4 is `hasMatrix`
 // (no longer `reserved[0]`). This entry point strictly reads only `ctx->numThreads` and
-// controls deterministic mode via `NCS_EXTERNAL_LDL_DETERMINISTIC=1`.
+// controls deterministic mode via `NCS_LDL_BACKSOLVE_DETERMINISTIC=1`.
 extern "C" __attribute__((visibility("default")))
 int ncs_ldl_external_backsolve(const NcsLdlFactorData* factor, double* rhs, int nRhs,
                                const NcsLdlBackSolveContext* ctx) {
@@ -34,7 +34,7 @@ int ncs_ldl_external_backsolve(const NcsLdlFactorData* factor, double* rhs, int 
         return NCS_LDL_RETCODE_SUCCESS;
     }
     if (factor->n == 0) {
-        std::memset(rhs, 0, (size_t)factor->nOld * (size_t)nRhs * sizeof(double));
+        std::fill_n(rhs, (size_t)factor->nOld * (size_t)nRhs, 0.0);
         return NCS_LDL_RETCODE_SUCCESS;
     }
 

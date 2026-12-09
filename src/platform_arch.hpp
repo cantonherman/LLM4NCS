@@ -54,8 +54,18 @@ inline void PrefetchReadT0(const void* ptr) noexcept {
 #endif
 }
 
+inline const char* GetEnvWithFallback(const char* primary, const char* legacy) noexcept {
+    const char* v = std::getenv(primary);
+    if (v && *v) return v;
+    if (legacy) {
+        v = std::getenv(legacy);
+        if (v && *v) return v;
+    }
+    return nullptr;
+}
+
 inline bool VerboseLogEnabled() noexcept {
-    const char* env = std::getenv("NCS_EXTERNAL_LDL_VERBOSE");
+    const char* env = GetEnvWithFallback("NCS_LDL_BACKSOLVE_VERBOSE", "NCS_EXTERNAL_LDL_VERBOSE");
     return env && *env && env[0] != '0' && env[0] != 'f' && env[0] != 'F';
 }
 
@@ -174,17 +184,20 @@ inline void AtomicAddDouble(double* ptr, double val) noexcept {
 // Cross-Architecture CPU / Cache / NUMA Topology & Adaptive Affinity Policy
 // ============================================================================
 enum class AffinityPolicy {
-    Auto  = 0, // NUMA-local on multi-NUMA when T fits in 1 NUMA; L3-spread on UMA partial-chip; unconstrained otherwise
-    On    = 1, // Always spread round-robin across discovered L3/NUMA domains
-    Off   = 2, // Never call pthread_setaffinity_np
-    Local = 3  // Always keep workers inside the caller's NUMA node
+    Auto  = 0, // Default: unconstrained on ALL multi-NUMA & full-chip UMA; L3-spread only on 1-NUMA multi-CCD partial-chip
+    Off   = 1, // Never call pthread_setaffinity_np
+    On    = 2, // Always spread round-robin across discovered L3/NUMA domains
+    Local = 3  // Keep workers inside the caller's NUMA node
 };
 
 inline AffinityPolicy GetAffinityPolicy() noexcept {
-    const char* env = std::getenv("NCS_EXTERNAL_LDL_AFFINITY");
+    const char* env = GetEnvWithFallback("NCS_LDL_BACKSOLVE_AFFINITY", "NCS_EXTERNAL_LDL_AFFINITY");
     if (!env || !*env) return AffinityPolicy::Auto;
     if (env[0] == '0' || ((env[0] == 'o' || env[0] == 'O') && (env[1] == 'f' || env[1] == 'F'))) {
         return AffinityPolicy::Off;
+    }
+    if (env[0] == 'a' || env[0] == 'A') {
+        return AffinityPolicy::Auto;
     }
     if (env[0] == 'l' || env[0] == 'L') {
         return AffinityPolicy::Local;
@@ -443,23 +456,10 @@ struct CpuTopology {
             if (totalAllowed <= T) {
                 return std::vector<int>(T, -1);
             }
+            // On multi-NUMA systems, Factorize() allocates factor pages across all NUMA nodes via unpinned OpenMP,
+            // so pinning backsolve to a single NUMA node halves/quarters aggregate DRAM bandwidth and L3 cache.
+            // Leave multi-NUMA unconstrained so all memory controllers stay active.
             if (numNumaNodes > 1) {
-                // Multi-NUMA (e.g. 4-NUMA Kunpeng 920 or dual-socket EPYC):
-                // Keep all threads strictly inside the caller's NUMA node whenever T fits in one NUMA node,
-                // avoiding remote-DRAM bandwidth collapse and cross-socket spin-barrier stalls.
-                int ni = callerNumaIdx();
-                int localPhys = (ni >= 0 && ni < (int)numaPhysCount.size()) ? numaPhysCount[ni] : totalPhysCores;
-                if (T <= localPhys) {
-                    std::vector<int> localDoms;
-                    for (int d = 0; d < nL3Domains; ++d) {
-                        if (domainNumaIdx[d] == ni) localDoms.push_back(d);
-                    }
-                    if (localDoms.size() > 1 && T <= localPhys / 2) {
-                        return spreadOverDoms(localDoms);
-                    }
-                    return std::vector<int>(T, nL3Domains + ni);
-                }
-                // When T exceeds a single NUMA node, leave OS scheduling unconstrained across allowed CPUs.
                 return std::vector<int>(T, -1);
             }
             // Single-NUMA UMA:
@@ -477,19 +477,7 @@ struct CpuTopology {
 
     // Adaptive per-thread topPriv capacity (doubles) scaled to active L3 cache budget
     size_t adaptiveTopBufCap(int T) const noexcept {
-        int activeDoms = nL3Domains;
-        if (numNumaNodes > 1) {
-            int ni = callerNumaIdx();
-            int localPhys = (ni >= 0 && ni < (int)numaPhysCount.size()) ? numaPhysCount[ni] : totalPhysCores;
-            if (T <= localPhys) {
-                int cnt = 0;
-                for (int d = 0; d < nL3Domains; ++d) {
-                    if (domainNumaIdx[d] == ni) ++cnt;
-                }
-                if (cnt > 0) activeDoms = cnt;
-            }
-        }
-        size_t totalL3 = l3DomainBytes * (size_t)std::max(1, activeDoms);
+        size_t totalL3 = l3DomainBytes * (size_t)std::max(1, nL3Domains);
         size_t perThreadBytes = totalL3 / (size_t)std::max(1, 2 * T);
         size_t doubles = perThreadBytes / sizeof(double);
         return std::clamp<size_t>(doubles, 65536ULL, 262144ULL);
@@ -525,7 +513,7 @@ struct alignas(64) SpinBarrier {
         } else {
             int spins = 0;
             while (phase.load(std::memory_order_acquire) != nextPhase) {
-                if (++spins < 2048) {
+                if (++spins < 4096) {
                     CpuSpinPause();
                 } else {
                     std::this_thread::yield();

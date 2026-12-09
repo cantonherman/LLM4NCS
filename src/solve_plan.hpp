@@ -78,6 +78,7 @@ struct TopLevelGroup {
     std::vector<int64_t> smallSendOff;
     std::vector<int> bigNodes;
     std::vector<int32_t> bigTopIdx;
+    bool bwdBigBalanced = false;
 };
 
 // Purely symbolic fingerprint: independent of numeric values, swaps, 2x2 pivots, or buffer reallocation.
@@ -156,12 +157,13 @@ struct NumericFingerprint {
     const NcsLdlFactorData* facPtr = nullptr;
     const void* memPtr = nullptr;
     uint64_t memBytes = 0;
-    int32_t nOld = 0, n = 0, nSup = 0, num2x2 = 0, numSwapPairs = 0;
+    int32_t nOld = 0, n = 0, nSup = 0, num2x2 = 0, numSwapPairs = 0, hasScale = 0;
     int64_t nFacNz = 0;
     const int32_t* supColStart = nullptr;
     const int32_t* supRowPtr = nullptr;
     const int32_t* numSwaps = nullptr;
     const int32_t* row2x2 = nullptr;
+    const double* rhsScale = nullptr;
     uint64_t numHash = 0;
     int numThreads = 0;
     bool deterministic = false;
@@ -171,6 +173,15 @@ struct NumericFingerprint {
         uint64_t h = 0xD1B54A32D192ED03ULL;
         h = HashIntArrayBounded(f.numSwaps, f.nSup, h);
         h = HashIntArrayBounded(f.row2x2, f.num2x2, h);
+        if (f.hasScale != 0 && f.rhsScale && f.n > 0) {
+            const int step = std::max(1, f.n / 64);
+            for (int i = 0; i < f.n; i += step) {
+                uint64_t bits;
+                std::memcpy(&bits, &f.rhsScale[i], sizeof(bits));
+                h ^= bits;
+                h *= 0x94D049BB133111EBULL;
+            }
+        }
         return h;
     }
 
@@ -184,11 +195,13 @@ struct NumericFingerprint {
         fp.nSup = f.nSup;
         fp.num2x2 = f.num2x2;
         fp.numSwapPairs = f.numSwapPairs;
+        fp.hasScale = f.hasScale;
         fp.nFacNz = f.nFacNz;
         fp.supColStart = f.supColStart;
         fp.supRowPtr = f.supRowPtr;
         fp.numSwaps = f.numSwaps;
         fp.row2x2 = f.row2x2;
+        fp.rhsScale = f.rhsScale;
         fp.numHash = computeNumHash(f);
         fp.numThreads = th;
         fp.deterministic = det;
@@ -202,9 +215,9 @@ struct NumericFingerprint {
             return false;
         }
         if (nOld != f.nOld || n != f.n || nSup != f.nSup || nFacNz != f.nFacNz) return false;
-        if (num2x2 != f.num2x2 || numSwapPairs != f.numSwapPairs) return false;
+        if (num2x2 != f.num2x2 || numSwapPairs != f.numSwapPairs || hasScale != f.hasScale) return false;
         if (supColStart != f.supColStart || supRowPtr != f.supRowPtr ||
-            numSwaps != f.numSwaps || row2x2 != f.row2x2) return false;
+            numSwaps != f.numSwaps || row2x2 != f.row2x2 || rhsScale != f.rhsScale) return false;
         return numHash == computeNumHash(f);
     }
 };
@@ -217,7 +230,8 @@ struct FactorPlan {
     bool deterministic = false;
     std::vector<int> cpuMap;
 
-    // Lightweight numeric-phase offsets rebuilt in O(nSup + num2x2) when pivoting changes
+    // Lightweight numeric-phase arrays rebuilt quickly on re-Factorize
+    std::vector<double> permScale;
     std::vector<int32_t> swapOff;
     std::vector<int32_t> p2x2Off;
 };
@@ -415,13 +429,12 @@ inline std::shared_ptr<const SymbolicPlan> BuildSymbolicPlan(const NcsLdlFactorD
             maxBwdLv = std::max(maxBwdLv, lv);
         }
 
-        const int64_t singleBigThresh = std::max<int64_t>(32768, (int64_t)T * 2048);
         auto isBigNode = [&](int j, int levelNodeCount) -> bool {
             int sz = f.supColStart[j + 1] - f.supColStart[j];
             int r = (f.supRowPtr[j + 1] - f.supRowPtr[j]) - sz;
             if (r < 384) return false;
             int64_t area = (int64_t)r * sz;
-            if (levelNodeCount == 1) return area >= singleBigThresh;
+            if (levelNodeCount == 1) return area >= 16384;
             return (area >= 65536) && (levelNodeCount <= 4 || area >= 262144);
         };
 
@@ -532,9 +545,22 @@ inline std::shared_ptr<const SymbolicPlan> BuildSymbolicPlan(const NcsLdlFactorD
         sp->bwdTopLevels.resize(maxBwdLv + 1);
         for (int l = 0; l <= maxBwdLv; ++l) {
             int cnt = (int)tmpBwd[l].size();
+            auto& grp = sp->bwdTopLevels[l];
             for (int j : tmpBwd[l]) {
-                if (isBigNode(j, cnt)) sp->bwdTopLevels[l].bigNodes.push_back(j);
-                else sp->bwdTopLevels[l].smallNodes.push_back(j);
+                if (isBigNode(j, cnt)) grp.bigNodes.push_back(j);
+                else grp.smallNodes.push_back(j);
+            }
+            if (grp.bigNodes.size() >= 2) {
+                int64_t sumArea = 0, maxArea = 0;
+                for (int j : grp.bigNodes) {
+                    int sz = f.supColStart[j + 1] - f.supColStart[j];
+                    int r = (f.supRowPtr[j + 1] - f.supRowPtr[j]) - sz;
+                    int64_t a = std::max<int64_t>(1, (int64_t)r * sz);
+                    sumArea += a;
+                    if (a > maxArea) maxArea = a;
+                }
+                // Only use fixed team split when sibling bigNodes are well-balanced (within 25% of mean)
+                grp.bwdBigBalanced = (maxArea * 4 * (int64_t)grp.bigNodes.size() <= sumArea * 5);
             }
         }
     }
@@ -551,6 +577,24 @@ inline std::shared_ptr<const FactorPlan> BuildNumericPlan(const NcsLdlFactorData
     plan->deterministic = sym->deterministic;
     plan->cpuMap = sym->cpuMap;
     plan->sym = std::move(sym);
+
+    if (f.hasScale != 0 && f.rhsScale && f.permInv && f.n > 0) {
+        plan->permScale.resize((size_t)f.n);
+        if (plan->effThreads > 1 && f.n >= 65536) {
+            GetSpinPool().parallelRun(plan->effThreads, plan->cpuMap, [&](int tid, int numT) {
+                const int chunk = (f.n + numT - 1) / numT;
+                const int beg = std::min(f.n, tid * chunk);
+                const int end = std::min(f.n, (tid + 1) * chunk);
+                for (int p = beg; p < end; ++p) {
+                    plan->permScale[p] = f.rhsScale[f.permInv[p]];
+                }
+            });
+        } else {
+            for (int p = 0; p < f.n; ++p) {
+                plan->permScale[p] = f.rhsScale[f.permInv[p]];
+            }
+        }
+    }
 
     plan->swapOff.resize((size_t)f.nSup + 1, 0);
     plan->p2x2Off.resize((size_t)f.nSup + 1, 0);
@@ -712,7 +756,7 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
             ws.topPriv.resize(T);
             for (int t = oldSz; t < T; ++t) {
                 ws.topPriv[t].ensure((size_t)sp.nTopCols + 8);
-                std::memset(ws.topPriv[t].data, 0, ws.topPriv[t].cap * sizeof(double));
+                std::fill_n(ws.topPriv[t].data, ws.topPriv[t].cap, 0.0);
             }
         }
         ws.dirtyLo.assign(T, sp.nTopCols);
@@ -724,11 +768,12 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
         ws.uPriv[t].ensure((size_t)std::max(1, sp.maxRowsRest) + 8);
         if (useTopBuf && ws.topPriv[t].cap < (size_t)sp.nTopCols + 8) {
             ws.topPriv[t].ensure((size_t)sp.nTopCols + 8);
-            std::memset(ws.topPriv[t].data, 0, ws.topPriv[t].cap * sizeof(double));
+            std::fill_n(ws.topPriv[t].data, ws.topPriv[t].cap, 0.0);
         }
     }
 
     const int32_t* __restrict inGather = sp.inGatherIdx.data();
+    const double* __restrict pScale = (hasScale && !plan.permScale.empty()) ? plan.permScale.data() : nullptr;
     const int32_t* __restrict swapOff = plan.swapOff.data();
     const int32_t* __restrict p2x2Off = plan.p2x2Off.data();
     const int32_t* __restrict colToTop = sp.nTopCols > 0 ? sp.colToTop.data() : nullptr;
@@ -739,10 +784,10 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
         double* __restrict uBuf = ws.uPriv[0].data;
         int dummyLo = 0, dummyHi = -1;
 
-        if (!hasScale) {
+        if (!pScale) {
             for (int p = 0; p < n; ++p) yP[p] = rhsIn[inGather[p]];
         } else {
-            for (int p = 0; p < n; ++p) yP[p] = rhsIn[inGather[p]] * f.rhsScale[f.permInv[p]];
+            for (int p = 0; p < n; ++p) yP[p] = rhsIn[inGather[p]] * pScale[p];
         }
 
         for (int j = 0; j < f.nSup; ++j) {
@@ -841,25 +886,20 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
         double* __restrict topBuf = useTopBuf ? ws.topPriv[tid].data : nullptr;
         double* __restrict sendBuf = useSendBuf ? ws.sendBuf.data : nullptr;
 
-        // Steps 0 + 1 + 2: Fused gather + scale + permute (reads rhsScale[permInv[p]] directly, zero permScale alloc)
+        // Steps 0 + 1 + 2: Fused gather + sequential scale + permute
         {
             const int chunk = (n + numT - 1) / numT;
             const int pBeg = std::min(n, tid * chunk);
             const int pEnd = std::min(n, (tid + 1) * chunk);
-            if (!hasScale) {
+            if (!pScale) {
                 for (int p = pBeg; p < pEnd; ++p) {
                     if (p + 24 < pEnd) PrefetchReadT0(&rhsIn[inGather[p + 24]]);
                     yP[p] = rhsIn[inGather[p]];
                 }
             } else {
-                const int32_t* __restrict pInv = f.permInv;
-                const double* __restrict rScale = f.rhsScale;
                 for (int p = pBeg; p < pEnd; ++p) {
-                    if (p + 24 < pEnd) {
-                        PrefetchReadT0(&rhsIn[inGather[p + 24]]);
-                        PrefetchReadT0(&rScale[pInv[p + 24]]);
-                    }
-                    yP[p] = rhsIn[inGather[p]] * rScale[pInv[p]];
+                    if (p + 24 < pEnd) PrefetchReadT0(&rhsIn[inGather[p + 24]]);
+                    yP[p] = rhsIn[inGather[p]] * pScale[p];
                 }
             }
         }
@@ -1096,7 +1136,7 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
                     if (rBeg < rEnd) {
                         K.l21TransGatherGemv1(m, lda, rBeg, rEnd, panel, rowIds, yP, uBuf, w);
                     } else {
-                        std::memset(w, 0, (size_t)m * sizeof(double));
+                        std::fill_n(w, (size_t)m, 0.0);
                     }
                     ws.barrier.wait(barPhase);
 
@@ -1128,8 +1168,8 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
                     }
                     ws.barrier.wait(barPhase);
                 }
-            } else if (nBig >= numT) {
-                // Enough bigNodes to give each thread whole independent bigNodes (1 barrier total!)
+            } else if (nBig >= numT && grp.bwdBigBalanced) {
+                // Enough balanced bigNodes to give each thread whole independent bigNodes (1 barrier total!)
                 for (int bi = tid; bi < nBig; bi += numT) {
                     const int j = grp.bigNodes[bi];
                     const int bj = f.supColStart[j];
@@ -1156,9 +1196,8 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
                     }
                 }
                 ws.barrier.wait(barPhase);
-            } else if (nBig >= 2) {
-                // Partition numT threads into nBig disjoint deterministic teams:
-                // 2 barriers total for ALL nBig nodes instead of 2*nBig, with parallel w-reduction & L22^T TRSV!
+            } else if (nBig >= 2 && grp.bwdBigBalanced) {
+                // Partition numT threads into nBig disjoint deterministic teams (balanced work guaranteed)
                 const int base = numT / nBig;
                 const int rem = numT % nBig;
                 const int splitT = rem * (base + 1);
@@ -1188,7 +1227,7 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
                     if (rBeg < rEnd) {
                         K.l21TransGatherGemv1(m, lda, rBeg, rEnd, panel, rowIds, yP, uBuf, w);
                     } else {
-                        std::memset(w, 0, (size_t)m * sizeof(double));
+                        std::fill_n(w, (size_t)m, 0.0);
                     }
                 }
                 ws.barrier.wait(barPhase);
@@ -1208,6 +1247,57 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
                             curX[j2 + 1] -= q * w0[j2];
                         }
                     }
+                    if (m > 1) K.unitLowerTransTrsv1(m, panel, lda, curX);
+                    for (int s = swapOff[j + 1] - 1; s >= swapOff[j]; --s) {
+                        std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
+                    }
+                }
+                ws.barrier.wait(barPhase);
+            } else if (nBig >= 2) {
+                // Heterogeneous sibling bigNodes: all numT threads cooperate on each L21^T (zero starvation),
+                // then execute all nBig L22^T TRSV + swaps in parallel in a single phase!
+                for (int bi = 0; bi < nBig; ++bi) {
+                    const int j = grp.bigNodes[bi];
+                    const int bj = f.supColStart[j];
+                    const int m = f.supColStart[j + 1] - bj;
+                    const int rowStart = f.supRowPtr[j];
+                    const int lda = f.supRowPtr[j + 1] - rowStart;
+                    if (lda > m) {
+                        const int32_t* rowIds = f.supRowIds + rowStart;
+                        const double* panel = f.values + f.valPtr[j];
+                        double* curX = yP + bj;
+                        int rBeg = 0, rEnd = 0;
+                        SplitBlockRange(lda - m, 32, tid, numT, m, rBeg, rEnd);
+                        if (rBeg < rEnd) {
+                            K.l21TransGatherGemv1(m, lda, rBeg, rEnd, panel, rowIds, yP, uBuf, w);
+                        } else {
+                            std::fill_n(w, (size_t)m, 0.0);
+                        }
+                        ws.barrier.wait(barPhase);
+                        if (tid == 0) {
+                            double* w0 = ws.wPriv[0].data;
+                            for (int t = 1; t < numT; ++t) {
+                                const double* wt = ws.wPriv[t].data;
+                                for (int i = 0; i < m; ++i) w0[i] += wt[i];
+                            }
+                            for (int i = 0; i < m; ++i) curX[i] -= f.diagInv[bj + i] * w0[i];
+                            for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
+                                const int j2 = f.row2x2[k] - bj;
+                                const double q = f.q2x2[k];
+                                curX[j2] -= q * w0[j2 + 1];
+                                curX[j2 + 1] -= q * w0[j2];
+                            }
+                        }
+                        ws.barrier.wait(barPhase);
+                    }
+                }
+                for (int bi = tid; bi < nBig; bi += numT) {
+                    const int j = grp.bigNodes[bi];
+                    const int bj = f.supColStart[j];
+                    const int m = f.supColStart[j + 1] - bj;
+                    const int lda = f.supRowPtr[j + 1] - f.supRowPtr[j];
+                    const double* panel = f.values + f.valPtr[j];
+                    double* curX = yP + bj;
                     if (m > 1) K.unitLowerTransTrsv1(m, panel, lda, curX);
                     for (int s = swapOff[j + 1] - 1; s >= swapOff[j]; --s) {
                         std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
@@ -1347,7 +1437,7 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
             ws.topPriv.resize(T);
             for (int t = oldSz; t < T; ++t) {
                 ws.topPriv[t].ensure((size_t)sp.nTopCols * nRhs + 8);
-                std::memset(ws.topPriv[t].data, 0, ws.topPriv[t].cap * sizeof(double));
+                std::fill_n(ws.topPriv[t].data, ws.topPriv[t].cap, 0.0);
             }
         }
         ws.dirtyLo.assign(T, sp.nTopCols);
@@ -1359,11 +1449,12 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
         ws.uPriv[t].ensure((size_t)std::max(1, sp.maxRowsRest) * nRhs + 8);
         if (useTopBuf && ws.topPriv[t].cap < (size_t)sp.nTopCols * nRhs + 8) {
             ws.topPriv[t].ensure((size_t)sp.nTopCols * nRhs + 8);
-            std::memset(ws.topPriv[t].data, 0, ws.topPriv[t].cap * sizeof(double));
+            std::fill_n(ws.topPriv[t].data, ws.topPriv[t].cap, 0.0);
         }
     }
 
     const int32_t* __restrict inGather = sp.inGatherIdx.data();
+    const double* __restrict pScale = (hasScale && !plan.permScale.empty()) ? plan.permScale.data() : nullptr;
     const int32_t* __restrict swapOff = plan.swapOff.data();
     const int32_t* __restrict p2x2Off = plan.p2x2Off.data();
     const int32_t* __restrict colToTop = sp.nTopCols > 0 ? sp.colToTop.data() : nullptr;
@@ -1378,10 +1469,10 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
         for (int p = 0; p < n; ++p) {
             const int iOld = inGather[p];
             double* dst = yP + (size_t)p * nRhs;
-            if (!hasScale) {
+            if (!pScale) {
                 for (int c = 0; c < nRhs; ++c) dst[c] = rhsIn[(size_t)c * nOld + iOld];
             } else {
-                const double sc = f.rhsScale[f.permInv[p]];
+                const double sc = pScale[p];
                 for (int c = 0; c < nRhs; ++c) dst[c] = rhsIn[(size_t)c * nOld + iOld] * sc;
             }
         }
@@ -1452,10 +1543,10 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
             for (int p = pBeg; p < pEnd; ++p) {
                 const int iOld = inGather[p];
                 double* dst = yP + (size_t)p * nRhs;
-                if (!hasScale) {
+                if (!pScale) {
                     for (int c = 0; c < nRhs; ++c) dst[c] = rhsIn[(size_t)c * nOld + iOld];
                 } else {
-                    const double sc = f.rhsScale[f.permInv[p]];
+                    const double sc = pScale[p];
                     for (int c = 0; c < nRhs; ++c) dst[c] = rhsIn[(size_t)c * nOld + iOld] * sc;
                 }
             }
@@ -1637,7 +1728,7 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
                     if (rBeg < rEnd) {
                         K.l21TransGatherGemmMulti(m, lda, rBeg, rEnd, nRhs, panel, rowIds, yP, uBuf, w);
                     } else {
-                        std::memset(w, 0, (size_t)m * nRhs * sizeof(double));
+                        std::fill_n(w, (size_t)m * (size_t)nRhs, 0.0);
                     }
                     ws.barrier.wait(barPhase);
                     if (tid == 0) {
@@ -1656,7 +1747,7 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
                     }
                     ws.barrier.wait(barPhase);
                 }
-            } else if (nBig >= numT) {
+            } else if (nBig >= numT && grp.bwdBigBalanced) {
                 for (int bi = tid; bi < nBig; bi += numT) {
                     const int j = grp.bigNodes[bi];
                     const int bj = f.supColStart[j];
@@ -1673,7 +1764,7 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
                     K.backwardDiagMulti(bj, m, lda, nRhs, lda > m, f, panel, swapOff[j], swapOff[j + 1], p2x2Off[j], p2x2Off[j + 1], curX, w);
                 }
                 ws.barrier.wait(barPhase);
-            } else if (nBig >= 2) {
+            } else if (nBig >= 2 && grp.bwdBigBalanced) {
                 const int base = numT / nBig;
                 const int rem = numT % nBig;
                 const int splitT = rem * (base + 1);
@@ -1703,7 +1794,7 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
                     if (rBeg < rEnd) {
                         K.l21TransGatherGemmMulti(m, lda, rBeg, rEnd, nRhs, panel, rowIds, yP, uBuf, w);
                     } else {
-                        std::memset(w, 0, (size_t)m * nRhs * sizeof(double));
+                        std::fill_n(w, (size_t)m * (size_t)nRhs, 0.0);
                     }
                 }
                 ws.barrier.wait(barPhase);
@@ -1722,6 +1813,42 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
                     }
                 }
                 ws.barrier.wait(barPhase);
+            } else if (nBig >= 2) {
+                for (int bi = 0; bi < nBig; ++bi) {
+                    const int j = grp.bigNodes[bi];
+                    const int bj = f.supColStart[j];
+                    const int m = f.supColStart[j + 1] - bj;
+                    const int rowStart = f.supRowPtr[j];
+                    const int lda = f.supRowPtr[j + 1] - rowStart;
+                    const int32_t* rowIds = f.supRowIds + rowStart;
+                    const double* panel = f.values + f.valPtr[j];
+                    double* curX = yP + (size_t)bj * nRhs;
+                    if (lda > m) {
+                        int rBeg = 0, rEnd = 0;
+                        SplitBlockRange(lda - m, 16, tid, numT, m, rBeg, rEnd);
+                        if (rBeg < rEnd) {
+                            K.l21TransGatherGemmMulti(m, lda, rBeg, rEnd, nRhs, panel, rowIds, yP, uBuf, w);
+                        } else {
+                            std::fill_n(w, (size_t)m * (size_t)nRhs, 0.0);
+                        }
+                        ws.barrier.wait(barPhase);
+                        if (tid == 0) {
+                            double* w0 = ws.wPriv[0].data;
+                            const size_t len = (size_t)m * nRhs;
+                            for (int t = 1; t < numT; ++t) {
+                                const double* wt = ws.wPriv[t].data;
+                                for (size_t i = 0; i < len; ++i) w0[i] += wt[i];
+                            }
+                            K.backwardDiagMulti(bj, m, lda, nRhs, true, f, panel, swapOff[j], swapOff[j + 1], p2x2Off[j], p2x2Off[j + 1], curX, w0);
+                        }
+                        ws.barrier.wait(barPhase);
+                    } else {
+                        if (tid == 0) {
+                            K.backwardDiagMulti(bj, m, lda, nRhs, false, f, panel, swapOff[j], swapOff[j + 1], p2x2Off[j], p2x2Off[j + 1], curX, nullptr);
+                        }
+                        ws.barrier.wait(barPhase);
+                    }
+                }
             }
 
             if (!grp.smallNodes.empty()) {
@@ -1798,7 +1925,7 @@ inline void ExecuteSolveDispatch(const NcsLdlFactorData& f, const FactorPlan& pl
                                  Workspace& ws) {
     if (nRhs <= 0) return;
     if (f.n == 0) {
-        std::memset(solOut, 0, (size_t)f.nOld * (size_t)nRhs * sizeof(double));
+        std::fill_n(solOut, (size_t)f.nOld * (size_t)nRhs, 0.0);
         return;
     }
     if (nRhs == 1) {
@@ -1824,7 +1951,7 @@ inline int DefaultThreadCount() noexcept {
 }
 
 inline bool EnvDeterministicEnabled() noexcept {
-    const char* env = std::getenv("NCS_EXTERNAL_LDL_DETERMINISTIC");
+    const char* env = GetEnvWithFallback("NCS_LDL_BACKSOLVE_DETERMINISTIC", "NCS_EXTERNAL_LDL_DETERMINISTIC");
     if (!env || !*env) return false;
     if (env[0] == '0' && env[1] == '\0') return false;
     if ((env[0] == 'f' || env[0] == 'F') && (env[1] == '\0' || env[1] == 'a' || env[1] == 'A')) return false;
