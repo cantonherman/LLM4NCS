@@ -1,13 +1,33 @@
-## [v5.1] - 2026-12-09
-
-### 鍙樻洿鎽樿锛堥拡瀵瑰唴閮ㄥ弻骞冲彴 v5.0 闆嗘垚鍙嶉鐨勬牴鍥犱慨澶嶄笌浜や粯鍚堣锛?鍩轰簬鍗庝负鍐呴儴鐙崰璁＄畻鑺傜偣锛坅arch64 160C 4-NUMA + x86 Xeon Platinum 8378C 76C 2-NUMA锛夌殑 `v5` vs `v4` 瀹炴祴鍙嶉锛屽畾浣嶅苟褰诲簳淇 4 绫婚€€鍖栨牴鍥犲強鍏ㄩ儴鍚堝叆绾㈢嚎锛堜紭鍏堜繚闅?x86 鏈€浼樻€ц兘锛屽悓鏃舵秷闄?ARM64 SVE 鍔ｅ寲锛夛細
-
-### 鍙樻洿鏂囦欢娓呭崟锛堢浉瀵?v5.0锛?- `src/platform_arch.hpp`锛?  - 淇澶?NUMA 缁戞牳閫€鍖栵細`AffinityPolicy::Auto` 鍦ㄦ墍鏈夊 NUMA 绯荤粺锛坄numNumaNodes > 1`锛屽寘鎷?2 璺?Xeon 8378C 涓?4-NUMA aarch64锛変笂**瀹屽叏涓嶇粦鏍?*锛堢瓑鍚?`off`锛屼繚鐣?100% 璺ㄨ矾鑱氬悎鍐呭瓨甯﹀涓庤仛鍚?L3 缂撳瓨锛夛紱浠呭湪鍗?NUMA 澶?CCD 鏈哄櫒锛堝鍗曡矾 AMD EPYC锛変笖 `T <= totalPhysCores / 2` 鏃跺仛 L3 鏁ｅ垪銆?  - 鎭㈠ `SpinBarrier` 鑷棆璁℃暟 `4096` 浠ュ噺灏戠嫭鍗犺绠楄妭鐐瑰皬鍥剧煩闃典笂鐨勮繃鏃?`sched_yield`銆?  - 鐜鍙橀噺缁熶竴鏇村悕涓?`NCS_LDL_BACKSOLVE_AFFINITY` / `NCS_LDL_BACKSOLVE_VERBOSE`锛堜繚鐣欏師 `NCS_EXTERNAL_LDL_*` 鍏滃簳鍏煎锛夈€?- `src/simd_kernels.hpp`锛?  - **褰诲簳绉婚櫎 `L21GemvScatter1` 涓殑 `tmp256[256]` L1 鍐欏洖寰幆**锛堣寰幆鍦ㄥ闈㈡澘涓婃瘡 4 鍒楅澶栧紩鍏?50% L1 璇诲啓鎸囦护锛屽鑷?Ice Lake 鍗?512-bit 鍐欑鍙ｄ笌 ARM64 SVE 鍐欑绾块ケ鍜岋紝浜︽槸 SVE 鎱簬 NEON 16% 鐨勪富鍥狅級銆?  - **x86 AVX-512 鍗囩骇**锛歚k_avx512::L21GemvScatter1` 鍗囩骇涓?*绾瘎瀛樺櫒 128-row 脳 4-col 寰唴鏍?*锛?6 涓?ZMM 绱姞鍣?+ 4 涓箍鎾瘎瀛樺櫒 = 20/32 ZMM锛宍objdump` 楠岃瘉闆舵爤婧㈠嚭銆佸叏鍐呭瓨鎶樺彔 `vfmadd231pd`锛屽崟鍒楄繛缁祦寮忚闂?1 KB锛孴LB 鏌ユ壘鍑忓崐锛? 4 鍒楀叏闆跺揩閫熻烦杩囷紱`k_avx512::L21TransGatherGemv1` 浠呭湪 `cnt > 2048 && m > 16` 鏃跺惎鐢?`kBlock=2048` L1 鍒嗗潡锛堜腑灏忛潰鏉块浂棰濆寮€閿€锛夈€?  - **ARM64 SVE 鍏ㄩ潰淇**锛歚k_sve::L21GemvScatter1` 鏀逛负绾瘎瀛樺櫒 `8*vl 脳 4-col`锛堥浂 L1 婧㈠嚭锛夛紱`UnitLowerTrsv1`/`UnitLowerTransTrsv1`/`L21TransGatherGemv1` 涓诲惊鐜媶鍒嗕负婊″悜閲忛潪鍚堝苟璋撹瘝 `svptrue_b64()` + `svmla_f64_x`/`svmls_f64_x` + 鍗曟灏鹃儴鎺╃爜锛沗L21TransGatherGemv1` 鍦?`cnt <= 4096` 鏃跺崟瓒熷綊绾︼紙娑堥櫎楂橀 `svaddv_f64` 姘村钩褰掔害寮€閿€锛夈€?  - 瀹屾暣淇濈暀 `v5.0` 澶氬彸绔」锛?-col TRSM銆?-row 脳 VL SVE GEMM 绛夛級20%锝?8% 鐨勫疄娴嬫敹鐩娿€?  - 鍏ㄩ儴 16 澶?`std::memset` 鏇挎崲涓?`std::fill_n`锛涚幆澧冨彉閲忔洿鍚嶄负 `NCS_LDL_BACKSOLVE_ISA`銆?- `src/solve_plan.hpp`锛?  - 鎭㈠ `FactorPlan::permScale` 缂撳瓨锛屽湪 `BuildNumericPlan` 涓 `n >= 65536` **骞惰鏋勫缓**锛堣€楁椂 `< 0.2 ms`锛夛紝娑堥櫎绋虫€佹眰瑙ｄ腑 `f.rhsScale[f.permInv[p]]` 鐨勪簩娆￠殢鏈鸿瀛橈紙淇 `ecology1`銆乣mario002` 绛夊甫缂╂斁绋€鐤忓浘绋虫€侀€€鍖栵級锛屽悓鏃跺畬鏁翠繚鐣?`SymbolicPlan` 閲嶅垎瑙?100% 澶嶇敤鏀剁泭銆?  - 鎭㈠ `isBigNode` 鍗曡妭鐐归槇鍊?`16384`锛涘鍥炰唬鍚屽眰澶?`bigNodes` 澧炲姞璐熻浇鍧囪　鍒ゅ畾 `bwdBigBalanced`锛堜粎宸ヤ綔閲忓亸宸?鈮?5% 鏃跺惎鐢ㄥ洟闃熷垎缁勶紱闈炲潎琛″ぇ鑺傜偣淇濇寔鍏ㄧ嚎绋嬪崗浣?`SplitBlockRange` + 寤惰繜骞惰 `L22^T` TRSV锛岄伩鍏嶇嚎绋嬮ゥ楗匡級銆?  - 鍏ㄩ儴 9 澶?`std::memset` 鏇挎崲涓?`std::fill_n`锛涚幆澧冨彉閲忔洿鍚嶄负 `NCS_LDL_BACKSOLVE_DETERMINISTIC`銆?- `src/ncs_ext_backsolve.cpp`锛氭浛鎹㈡畫浣?1 澶?`std::memset` 涓?`std::fill_n`锛涘悓姝ユ敞閲娿€?- `SHA256SUMS`锛氳褰曟牳蹇?3 澶存枃浠舵牎楠屽拰渚涘唴閮ㄥ悓姝ユ牳楠屻€?
-### 鍚堝叆绾㈢嚎鏍￠獙
-- `grep -n "memset" src/platform_arch.hpp src/simd_kernels.hpp src/solve_plan.hpp`锛?*0 澶勫懡涓?*銆?- `OPT_LEVEL=O2 ./build.sh` 涓?`OPT_LEVEL=O3 ./build.sh`锛坄-std=c++17 -Wall -Wextra -Werror`锛夛細**闆跺憡璀﹂€氳繃**銆?
----
-
 # Changelog — NCS External LDL BackSolve & Iterative Refinement Module
+
+## [v5.1] - 2026-12-09 (Merged from `fix/v5.1-x86-numa-regression`)
+
+### 变更摘要（针对内部双平台 v5.0 集成反馈的根因修复与交付合规）
+基于华为内部独占计算节点（aarch64 160C 4-NUMA + Intel Xeon Platinum 8378C 76C 2-NUMA）的 `v5.0` vs `v4.0` 实测反馈，定位并彻底修复 4 类退化根因及全部合入红线（全平台兼容，架构权衡时严格 **x86 优先**）：
+
+### 变更文件清单（相对 `v5.0`）
+- `src/platform_arch.hpp`：
+  - 修复多 NUMA 绑核退化：`AffinityPolicy::Auto` 在所有多 NUMA 系统（`numNumaNodes > 1`，包括 2 路 Xeon 8378C 与 4-NUMA aarch64）默认**完全不绑核**（等同 `off`，释放 100% 跨路聚合内存带宽与聚合 L3 缓存）；仅在单 NUMA 多 CCD 机器（如单路 AMD EPYC）且 `T <= totalPhysCores / 2` 时做 L3 散列。
+  - 恢复 `SpinBarrier` 自旋计数 `4096`，避免独占计算节点小图矩阵过早触发 `sched_yield`。
+  - 环境变量统一更名为 `NCS_LDL_BACKSOLVE_AFFINITY` / `NCS_LDL_BACKSOLVE_VERBOSE`（保留原 `NCS_EXTERNAL_LDL_*` 兜底兼容）。
+- `src/simd_kernels.hpp`：
+  - 彻底移除 `L21GemvScatter1` 中的 `tmp256[256]` L1 写回循环（消除每 4 列 +50% L1 读写与 Ice Lake 单 512-bit 写端口 / SVE 写管线饱和问题）。
+  - **x86 AVX-512 升级**：`k_avx512::L21GemvScatter1` 升级为纯寄存器 **128-row × 4-col** 微内核（16 个 ZMM 累加器 + 4 个广播寄存器 = 20/32 ZMM，`objdump` 确认零栈溢出、全内存折叠 `vfmadd231pd`）+ 4 列全零快速跳过；`k_avx512::L21TransGatherGemv1` 仅在 `cnt > 2048 && m > 16` 时启用 `kBlock=2048` L1 分块。
+  - **ARM64 SVE 全面修复**：`k_sve::L21GemvScatter1` 改为纯寄存器 `8*vl × 4-col`；`UnitLowerTrsv1`/`UnitLowerTransTrsv1`/`L21TransGatherGemv1` 主循环拆分为满向量非合并谓词 `svptrue_b64()` + `svmla_f64_x`/`svmls_f64_x` + 单次尾部掩码；`L21TransGatherGemv1` 在 `cnt <= 4096` 时单趟归约（消除高频 `svaddv_f64` 开销）。
+  - 完整保留 `v5.0` 多右端项（4-col TRSM、8-row × VL SVE GEMM 等）20%～28% 加速收益。
+  - 全部 16 处 `std::memset` 替换为 `std::fill_n`；环境变量更名为 `NCS_LDL_BACKSOLVE_ISA`。
+- `src/solve_plan.hpp`：
+  - 恢复 `FactorPlan::permScale` 缓存，在 `BuildNumericPlan` 中对 `n >= 65536` 并行构建（`< 0.2 ms`），消除稳态求解中 `f.rhsScale[f.permInv[p]]` 的二次随机 Gather，同时完整保留 `SymbolicPlan` 重分解 100% 复用。
+  - 恢复 `isBigNode` 单节点阈值 `16384`；对回代同层多 `bigNodes` 增加 `bwdBigBalanced`（偏差 ≤25%）负载均衡守卫，非均衡时全线程协作 `SplitBlockRange` 计算 `L21^T` 并延迟并行执行全部 `L22^T` TRSV。
+  - 全部 9 处 `std::memset` 替换为 `std::fill_n`；环境变量更名为 `NCS_LDL_BACKSOLVE_DETERMINISTIC`。
+- `src/ncs_ext_backsolve.cpp`：替换残余 `std::memset` 为 `std::fill_n` 并更新注释。
+- `releases/v5.1/`、`VERSION`、`SHA256SUMS`、`releases/GIT_HISTORY.md`：更新完整的 `v5.1` 离线交付包、校验和与补丁（`diff_from_v5.0.patch`）。
+
+### 合入红线校验
+- `grep -n "memset" src/platform_arch.hpp src/simd_kernels.hpp src/solve_plan.hpp`：**0 处命中**。
+- `OPT_LEVEL=O2 ./build.sh` 与 `OPT_LEVEL=O3 ./build.sh`（`-std=c++17 -Wall -Wextra -Werror`）：**零告警通过**。
+
+---
 
 ## [v5.0] - 2026-12-08 (Merged from `feat/v5-dense-numa-symcache`)
 
