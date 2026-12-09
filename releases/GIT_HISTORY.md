@@ -1,9 +1,10 @@
 # Offline Git History Snapshot
 
-> Auto-generated at 2026-12-08 11:03:59 UTC from branch `main` (`b899119`) so offline ZIP recipients can inspect full project history without `.git/`.
+> Auto-generated at 2026-12-09 05:27:52 UTC from branch `main` (`a300493`) so offline ZIP recipients can inspect full project history without `.git/`.
 
 ## Version Tags
 ```text
+v5.1 | 4c6e44b | 2026-12-09 | v5.1: zero-memset compliance, multi-NUMA unconstrained Auto affinity, 128-row pure-register AVX-512, unpredicated SVE, parallel permScale & balanced bigNodes
 v5.0 | becb565 | 2026-12-08 | v5.0: C++17 zero-warning contract, NUMA-local Auto affinity, SVE & dense-panel tiling, SymbolicPlan reuse, balanced bigNodes
 v4.0 | 008eab8 | 2026-12-07 | v4.0: Cross-architecture (x86_64 AVX512/AVX2 + ARM64 SVE/NEON + Scalar) adaptive solver & dual-channel iterative refinement
 v3.1-baseline | 5ea95d7 | 2026-12-05 | v3.1: external LDL backsolve module with deterministic parallel mode
@@ -11,7 +12,46 @@ v3.1-baseline | 5ea95d7 | 2026-12-05 | v3.1: external LDL backsolve module with 
 
 ## Full Commit Graph & File Stats
 ```text
-* b899119 2026-12-08 lx (HEAD -> main, origin/main) — docs(releases): add unified offline delivery bundles under releases/ with manifest and diff patch| 
+* a300493 2026-12-09 lx (HEAD -> main, tag: v5.1) — docs(v5.1): fix UTF-8 Chinese encoding in CHANGELOG/EXPERIMENT_LOG, update README and add releases/v5.1/REPORT.md| 
+|  CHANGELOG.md            | 34 +++++++++++++++++++++++------
+|  README.md               | 55 ++++++++++++++++++++++++++---------------------
+|  docs/EXPERIMENT_LOG.md  | 17 ++++++++++++---
+|  releases/v5.1/REPORT.md | 51 +++++++++++++++++++++++++++++++++++++++++++
+|  4 files changed, 122 insertions(+), 35 deletions(-)
+
+*   cf3b431 2026-12-09 lx (origin/main) — Merge fix/v5.1-x86-numa-regression: release v5.1
+|\  
+| * 77530a5 2026-12-09 lx (origin/fix/v5.1-x86-numa-regression, fix/v5.1-x86-numa-regression) — fix(v5.1): eliminate multi-NUMA & single-RHS regressions, zero-memset compliance, 128-row AVX-512, unpredicated SVE, parallel permScale
+|/  |   
+|    CHANGELOG.md                    |   9 +
+|    SHA256SUMS                      |   3 +
+|    docs/EXPERIMENT_LOG.md          |   6 +
+|    logs/v5.1/ab16_16t_r1_v4.csv    |  17 +
+|    logs/v5.1/ab16_16t_r1_v51.csv   |  17 +
+|    logs/v5.1/det6_16t_v51.csv      |   7 +
+|    logs/v5.1/mrhs6_16t_r17_v4.csv  |   7 +
+|    logs/v5.1/mrhs6_16t_r17_v51.csv |   7 +
+|    logs/v5.1/mrhs6_16t_r4_v4.csv   |   7 +
+|    logs/v5.1/mrhs6_16t_r4_v51.csv  |   7 +
+|    src/ncs_ext_backsolve.cpp       |   4 +-
+|    src/platform_arch.hpp           |  60 ++-
+|    src/simd_kernels.hpp            | 836 +++++++++++++++++-------------------
+|    src/solve_plan.hpp              | 207 +++++++--
+|    14 files changed, 671 insertions(+), 523 deletions(-)
+
+* 3971020 2026-12-08 lx — chore(releases): complete offline git-replacement metadata (VERSION, GIT_HISTORY.md, SHA256SUMS, per-version manifests & diffs)| 
+|  README.md                                   |    7 +-
+|  VERSION                                     |    1 +
+|  releases/GIT_HISTORY.md                     |  136 +
+|  releases/v3.1/RELEASE_MANIFEST.md           |   34 +
+|  releases/v4.0/RELEASE_MANIFEST.md           |   60 +
+|  releases/v4.0/diff_from_v3.1-baseline.patch | 9507 +++++++++++++++++++++++++
+|  releases/v5.0/RELEASE_MANIFEST.md           |   22 +-
+|  releases/v5.0/SHA256SUMS                    |    6 +
+|  scripts/make_release_bundle.sh              |   88 +-
+|  9 files changed, 9830 insertions(+), 31 deletions(-)
+
+* b899119 2026-12-08 lx — docs(releases): add unified offline delivery bundles under releases/ with manifest and diff patch| 
 |  README.md                                         |   60 +-
 |  .../v3.1/REPORT.md                                |    0
 |  releases/v4.0/REPORT.md                           |  118 +
