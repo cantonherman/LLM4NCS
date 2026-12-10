@@ -76,9 +76,14 @@ struct TopLevelGroup {
     std::vector<int> smallNodes;
     std::vector<int32_t> smallTopIdx;
     std::vector<int64_t> smallSendOff;
+    bool smallNoConflict = false;
     std::vector<int> bigNodes;
     std::vector<int32_t> bigTopIdx;
     bool bwdBigBalanced = false;
+    bool bwdUseTeams = false;
+    std::vector<int32_t> bwdTeamBi;
+    std::vector<int32_t> bwdTeamBeg;
+    std::vector<int32_t> bwdTeamSize;
 };
 
 // Purely symbolic fingerprint: independent of numeric values, swaps, 2x2 pivots, or buffer reallocation.
@@ -452,6 +457,7 @@ inline std::shared_ptr<const SymbolicPlan> BuildSymbolicPlan(const NcsLdlFactorD
         }
 
         sp->fwdTopLevels.resize(maxFwdLv + 1);
+        std::vector<int32_t> seenRowLv(f.n, -1);
         for (int l = 0; l <= maxFwdLv; ++l) {
             int cnt = (int)tmpFwd[l].size();
             auto& grp = sp->fwdTopLevels[l];
@@ -463,6 +469,26 @@ inline std::shared_ptr<const SymbolicPlan> BuildSymbolicPlan(const NcsLdlFactorD
                     grp.smallNodes.push_back(j);
                     if (deterministic) grp.smallTopIdx.push_back(supToTopIdx[j]);
                 }
+            }
+            // Detect conflict-free smallNode levels so non-deterministic forward scatter avoids AtomicSubDouble CAS loops
+            if (grp.smallNodes.size() >= 2) {
+                bool conflict = false;
+                for (int j : grp.smallNodes) {
+                    const int m = f.supColStart[j + 1] - f.supColStart[j];
+                    const int rowStart = f.supRowPtr[j];
+                    const int lda = f.supRowPtr[j + 1] - rowStart;
+                    const int32_t* rowIds = f.supRowIds + rowStart;
+                    for (int r = m; r < lda; ++r) {
+                        const int row = rowIds[r];
+                        if (seenRowLv[row] == l) {
+                            conflict = true;
+                            break;
+                        }
+                        seenRowLv[row] = l;
+                    }
+                    if (conflict) break;
+                }
+                grp.smallNoConflict = !conflict;
             }
         }
 
@@ -550,17 +576,61 @@ inline std::shared_ptr<const SymbolicPlan> BuildSymbolicPlan(const NcsLdlFactorD
                 if (isBigNode(j, cnt)) grp.bigNodes.push_back(j);
                 else grp.smallNodes.push_back(j);
             }
-            if (grp.bigNodes.size() >= 2) {
-                int64_t sumArea = 0, maxArea = 0;
-                for (int j : grp.bigNodes) {
+            const int nBig = (int)grp.bigNodes.size();
+            if (nBig >= 2) {
+                std::vector<int64_t> bWork(nBig, 1);
+                int64_t sumWork = 0, maxWork = 0;
+                for (int bi = 0; bi < nBig; ++bi) {
+                    int j = grp.bigNodes[bi];
                     int sz = f.supColStart[j + 1] - f.supColStart[j];
                     int r = (f.supRowPtr[j + 1] - f.supRowPtr[j]) - sz;
-                    int64_t a = std::max<int64_t>(1, (int64_t)r * sz);
-                    sumArea += a;
-                    if (a > maxArea) maxArea = a;
+                    int64_t w = std::max<int64_t>(1, (int64_t)r * sz + ((int64_t)sz * sz) / 2);
+                    bWork[bi] = w;
+                    sumWork += w;
+                    if (w > maxWork) maxWork = w;
                 }
-                // Only use fixed team split when sibling bigNodes are well-balanced (within 25% of mean)
-                grp.bwdBigBalanced = (maxArea * 4 * (int64_t)grp.bigNodes.size() <= sumArea * 5);
+                grp.bwdBigBalanced = (maxWork * 4 * (int64_t)nBig <= sumWork * 5);
+
+                // Greedy bottleneck-minimizing proportional team allocation for 2 <= nBig < T:
+                // Handles heterogeneous sibling bigNodes in 2 barriers total (concurrent L21^T + L22^T TRSV).
+                if (nBig < T) {
+                    std::vector<int> tSz(nBig, 1);
+                    int remT = T - nBig;
+                    while (remT > 0) {
+                        int bestBi = 0;
+                        double bestLoad = (double)bWork[0] / (double)tSz[0];
+                        for (int bi = 1; bi < nBig; ++bi) {
+                            double load = (double)bWork[bi] / (double)tSz[bi];
+                            if (load > bestLoad) {
+                                bestLoad = load;
+                                bestBi = bi;
+                            }
+                        }
+                        tSz[bestBi]++;
+                        remT--;
+                    }
+                    double maxPerT = 0.0;
+                    for (int bi = 0; bi < nBig; ++bi) {
+                        double load = (double)bWork[bi] / (double)tSz[bi];
+                        if (load > maxPerT) maxPerT = load;
+                    }
+                    const double idealPerT = (double)sumWork / (double)T;
+                    if (maxPerT <= 1.22 * idealPerT) {
+                        grp.bwdUseTeams = true;
+                        grp.bwdTeamBi.resize(T);
+                        grp.bwdTeamBeg.resize(T);
+                        grp.bwdTeamSize.resize(T);
+                        int cur = 0;
+                        for (int bi = 0; bi < nBig; ++bi) {
+                            for (int k = 0; k < tSz[bi]; ++k) {
+                                grp.bwdTeamBi[cur + k] = bi;
+                                grp.bwdTeamBeg[cur + k] = cur;
+                                grp.bwdTeamSize[cur + k] = tSz[bi];
+                            }
+                            cur += tSz[bi];
+                        }
+                    }
+                }
             }
         }
     }
@@ -575,7 +645,12 @@ inline std::shared_ptr<const FactorPlan> BuildNumericPlan(const NcsLdlFactorData
     plan->fp = NumericFingerprint::make(f, reqThreads, deterministic, affMode);
     plan->effThreads = sym->effThreads;
     plan->deterministic = sym->deterministic;
-    plan->cpuMap = sym->cpuMap;
+    if (plan->effThreads > 1) {
+        const size_t facBytes = (f.nFacNz > 0) ? ((size_t)f.nFacNz * sizeof(double)) : 0;
+        plan->cpuMap = GetCpuTopology().buildAdaptiveDomainAssignment(plan->effThreads, f.values, facBytes);
+    } else {
+        plan->cpuMap = sym->cpuMap;
+    }
     plan->sym = std::move(sym);
 
     if (f.hasScale != 0 && f.rhsScale && f.permInv && f.n > 0) {
@@ -751,25 +826,18 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
     if ((int)ws.wPriv.size() < T) ws.wPriv.resize(T);
     if ((int)ws.uPriv.size() < T) ws.uPriv.resize(T);
     if (useTopBuf) {
-        if ((int)ws.topPriv.size() < T) {
-            int oldSz = (int)ws.topPriv.size();
-            ws.topPriv.resize(T);
-            for (int t = oldSz; t < T; ++t) {
-                ws.topPriv[t].ensure((size_t)sp.nTopCols + 8);
-                std::fill_n(ws.topPriv[t].data, ws.topPriv[t].cap, 0.0);
-            }
-        }
+        if ((int)ws.topPriv.size() < T) ws.topPriv.resize(T);
         ws.dirtyLo.assign(T, sp.nTopCols);
         ws.dirtyHi.assign(T, -1);
     }
 
-    for (int t = 0; t < T; ++t) {
-        ws.wPriv[t].ensure((size_t)sp.maxSupSize + 8);
-        ws.uPriv[t].ensure((size_t)std::max(1, sp.maxRowsRest) + 8);
-        if (useTopBuf && ws.topPriv[t].cap < (size_t)sp.nTopCols + 8) {
-            ws.topPriv[t].ensure((size_t)sp.nTopCols + 8);
-            std::fill_n(ws.topPriv[t].data, ws.topPriv[t].cap, 0.0);
-        }
+    const size_t wNeed = (size_t)sp.maxSupSize + 8;
+    const size_t uNeed = (size_t)std::max(1, sp.maxRowsRest) + 8;
+    const size_t topNeed = useTopBuf ? ((size_t)sp.nTopCols + 8) : 0;
+
+    if (T == 1) {
+        ws.wPriv[0].ensure(wNeed);
+        ws.uPriv[0].ensure(uNeed);
     }
 
     const int32_t* __restrict inGather = sp.inGatherIdx.data();
@@ -878,7 +946,15 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
     const size_t nDynPhases = sp.fwdTopLevels.size() + sp.bwdTopLevels.size() + 2;
     ws.ensureDynCursors(nDynPhases);
 
-    GetSpinPool().parallelRun(T, sp.cpuMap, [&](int tid, int numT) {
+    GetSpinPool().parallelRun(T, plan.cpuMap, [&](int tid, int numT) {
+        // Per-thread NUMA-local first-touch allocation for private scratchpads (zero extra barriers)
+        ws.wPriv[tid].ensure(wNeed);
+        ws.uPriv[tid].ensure(uNeed);
+        if (useTopBuf && ws.topPriv[tid].cap < topNeed) {
+            ws.topPriv[tid].ensure(topNeed);
+            std::fill_n(ws.topPriv[tid].data, ws.topPriv[tid].cap, 0.0);
+        }
+
         int barPhase = 0;
         size_t dynIdx = 0;
         double* __restrict w = ws.wPriv[tid].data;
@@ -981,21 +1057,35 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
                 const int tcBeg = std::min(nTop, tid * chunk);
                 const int tcEnd = std::min(nTop, (tid + 1) * chunk);
 
+                // Cache-blocked sequential reduction (256 doubles = 2 KB L1-hot tile):
+                // Eliminates T-way strided cache/TLB thrashing while preserving exact t=0..numT-1 deterministic order.
                 if (tcBeg < tcEnd) {
-                    for (int tc = tcBeg; tc < tcEnd; ++tc) {
-                        double sum = 0.0;
+                    alignas(64) double acc[256];
+                    for (int tc0 = tcBeg; tc0 < tcEnd; tc0 += 256) {
+                        const int len = std::min(256, tcEnd - tc0);
+                        const int tcHi = tc0 + len - 1;
+                        bool anyActive = false;
                         for (int t = 0; t < numT; ++t) {
-                            if (tc >= ws.dirtyLo[t] && tc <= ws.dirtyHi[t]) {
-                                double v = ws.topPriv[t].data[tc];
-                                uint64_t bits;
-                                std::memcpy(&bits, &v, sizeof(bits));
-                                if (bits != 0) {
-                                    sum += v;
-                                    ws.topPriv[t].data[tc] = 0.0;
-                                }
+                            const int lo = ws.dirtyLo[t];
+                            const int hi = ws.dirtyHi[t];
+                            if (lo > tcHi || hi < tc0) continue;
+                            const int sBeg = std::max(tc0, lo) - tc0;
+                            const int sEnd = std::min(tcHi, hi) - tc0 + 1;
+                            double* __restrict src = ws.topPriv[t].data + tc0;
+                            if (!anyActive) {
+                                std::fill_n(acc, (size_t)len, 0.0);
+                                anyActive = true;
+                            }
+                            for (int k = sBeg; k < sEnd; ++k) {
+                                acc[k] += src[k];
+                                src[k] = 0.0;
                             }
                         }
-                        if (sum != 0.0) yP[topToCol[tc]] -= sum;
+                        if (anyActive) {
+                            for (int k = 0; k < len; ++k) {
+                                if (acc[k] != 0.0) yP[topToCol[tc0 + k]] -= acc[k];
+                            }
+                        }
                     }
                 }
                 ws.barrier.wait(barPhase);
@@ -1061,6 +1151,8 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
                         if (lda > m) {
                             if (sp.deterministic) {
                                 K.l21GemvToBuf1(m, lda, panel, curX, sendBuf + grp.smallSendOff[idx]);
+                            } else if (grp.smallNoConflict) {
+                                K.l21GemvScatter1[0](m, lda, m, lda, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
                             } else {
                                 K.l21GemvScatter1[3](m, lda, m, lda, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
                             }
@@ -1196,21 +1288,11 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
                     }
                 }
                 ws.barrier.wait(barPhase);
-            } else if (nBig >= 2 && grp.bwdBigBalanced) {
-                // Partition numT threads into nBig disjoint deterministic teams (balanced work guaranteed)
-                const int base = numT / nBig;
-                const int rem = numT % nBig;
-                const int splitT = rem * (base + 1);
-                int myBi, tBeg, lnumT;
-                if (tid < splitT) {
-                    myBi = tid / (base + 1);
-                    tBeg = myBi * (base + 1);
-                    lnumT = base + 1;
-                } else {
-                    myBi = rem + (tid - splitT) / base;
-                    tBeg = splitT + (myBi - rem) * base;
-                    lnumT = base;
-                }
+            } else if (nBig >= 2 && grp.bwdUseTeams) {
+                // Proportional bottleneck-balanced disjoint teams (precomputed in SymbolicPlan; 2 barriers total)
+                const int myBi = grp.bwdTeamBi[tid];
+                const int tBeg = grp.bwdTeamBeg[tid];
+                const int lnumT = grp.bwdTeamSize[tid];
                 const int ltid = tid - tBeg;
                 const int j = grp.bigNodes[myBi];
                 const int bj = f.supColStart[j];
@@ -1432,25 +1514,18 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
     if ((int)ws.wPriv.size() < T) ws.wPriv.resize(T);
     if ((int)ws.uPriv.size() < T) ws.uPriv.resize(T);
     if (useTopBuf) {
-        if ((int)ws.topPriv.size() < T) {
-            int oldSz = (int)ws.topPriv.size();
-            ws.topPriv.resize(T);
-            for (int t = oldSz; t < T; ++t) {
-                ws.topPriv[t].ensure((size_t)sp.nTopCols * nRhs + 8);
-                std::fill_n(ws.topPriv[t].data, ws.topPriv[t].cap, 0.0);
-            }
-        }
+        if ((int)ws.topPriv.size() < T) ws.topPriv.resize(T);
         ws.dirtyLo.assign(T, sp.nTopCols);
         ws.dirtyHi.assign(T, -1);
     }
 
-    for (int t = 0; t < T; ++t) {
-        ws.wPriv[t].ensure((size_t)sp.maxSupSize * nRhs + 8);
-        ws.uPriv[t].ensure((size_t)std::max(1, sp.maxRowsRest) * nRhs + 8);
-        if (useTopBuf && ws.topPriv[t].cap < (size_t)sp.nTopCols * nRhs + 8) {
-            ws.topPriv[t].ensure((size_t)sp.nTopCols * nRhs + 8);
-            std::fill_n(ws.topPriv[t].data, ws.topPriv[t].cap, 0.0);
-        }
+    const size_t wNeed = (size_t)sp.maxSupSize * (size_t)nRhs + 8;
+    const size_t uNeed = (size_t)std::max(1, sp.maxRowsRest) * (size_t)nRhs + 8;
+    const size_t topNeed = useTopBuf ? ((size_t)sp.nTopCols * (size_t)nRhs + 8) : 0;
+
+    if (T == 1) {
+        ws.wPriv[0].ensure(wNeed);
+        ws.uPriv[0].ensure(uNeed);
     }
 
     const int32_t* __restrict inGather = sp.inGatherIdx.data();
@@ -1528,7 +1603,15 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
     const size_t nDynPhases = sp.fwdTopLevels.size() + sp.bwdTopLevels.size() + 2;
     ws.ensureDynCursors(nDynPhases);
 
-    GetSpinPool().parallelRun(T, sp.cpuMap, [&](int tid, int numT) {
+    GetSpinPool().parallelRun(T, plan.cpuMap, [&](int tid, int numT) {
+        // Per-thread NUMA-local first-touch allocation for private scratchpads (zero extra barriers)
+        ws.wPriv[tid].ensure(wNeed);
+        ws.uPriv[tid].ensure(uNeed);
+        if (useTopBuf && ws.topPriv[tid].cap < topNeed) {
+            ws.topPriv[tid].ensure(topNeed);
+            std::fill_n(ws.topPriv[tid].data, ws.topPriv[tid].cap, 0.0);
+        }
+
         int barPhase = 0;
         size_t dynIdx = 0;
         double* __restrict w = ws.wPriv[tid].data;
@@ -1661,6 +1744,8 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
                         if (lda > m) {
                             if (sp.deterministic) {
                                 K.l21GemmToBufMulti(m, lda, nRhs, panel, curX, sendBuf + (size_t)grp.smallSendOff[idx] * nRhs);
+                            } else if (grp.smallNoConflict) {
+                                K.l21GemmScatterMulti[0](m, lda, m, lda, nRhs, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
                             } else {
                                 K.l21GemmScatterMulti[3](m, lda, m, lda, nRhs, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
                             }
@@ -1764,20 +1849,10 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
                     K.backwardDiagMulti(bj, m, lda, nRhs, lda > m, f, panel, swapOff[j], swapOff[j + 1], p2x2Off[j], p2x2Off[j + 1], curX, w);
                 }
                 ws.barrier.wait(barPhase);
-            } else if (nBig >= 2 && grp.bwdBigBalanced) {
-                const int base = numT / nBig;
-                const int rem = numT % nBig;
-                const int splitT = rem * (base + 1);
-                int myBi, tBeg, lnumT;
-                if (tid < splitT) {
-                    myBi = tid / (base + 1);
-                    tBeg = myBi * (base + 1);
-                    lnumT = base + 1;
-                } else {
-                    myBi = rem + (tid - splitT) / base;
-                    tBeg = splitT + (myBi - rem) * base;
-                    lnumT = base;
-                }
+            } else if (nBig >= 2 && grp.bwdUseTeams) {
+                const int myBi = grp.bwdTeamBi[tid];
+                const int tBeg = grp.bwdTeamBeg[tid];
+                const int lnumT = grp.bwdTeamSize[tid];
                 const int ltid = tid - tBeg;
                 const int j = grp.bigNodes[myBi];
                 const int bj = f.supColStart[j];

@@ -76,7 +76,7 @@ struct SimdKernels {
 };
 
 // ============================================================================
-// Common Scatter Helper for Single-RHS Chunked Register-Blocked Kernels
+// Common Scatter & Small-Panel Helpers for Single-RHS Kernels
 // ============================================================================
 template <int Mode>
 inline void ScatterTmpChunk1(int r0, int cnt, const double* __restrict tmp,
@@ -87,32 +87,140 @@ inline void ScatterTmpChunk1(int r0, int cnt, const double* __restrict tmp,
                              double* __restrict topBuf,
                              int& topDirtyLo, int& topDirtyHi) noexcept {
     if constexpr (Mode == 0) {
-        for (int k = 0; k < cnt; ++k) {
-            if (k + 12 < cnt) PrefetchReadT0(&x[rowIds[r0 + k + 12]]);
-            x[rowIds[r0 + k]] -= tmp[k];
+        const int32_t* __restrict rPtr = rowIds + r0;
+        int k = 0;
+        for (; k + 16 < cnt; ++k) {
+            PrefetchWriteT0(&x[rPtr[k + 16]]);
+            x[rPtr[k]] -= tmp[k];
+        }
+        for (; k < cnt; ++k) {
+            x[rPtr[k]] -= tmp[k];
         }
     } else if constexpr (Mode == 1) {
+        const int32_t* __restrict rPtr = rowIds + r0;
         int k = 0;
-        while (k < cnt && rowIds[r0 + k] < colHi) {
-            x[rowIds[r0 + k]] -= tmp[k];
+        while (k < cnt && rPtr[k] < colHi) {
+            if (k + 16 < cnt) PrefetchWriteT0(&x[rPtr[k + 16]]);
+            x[rPtr[k]] -= tmp[k];
             ++k;
         }
         for (; k < cnt; ++k) {
-            int tc = colToTop[rowIds[r0 + k]];
+            int tc = colToTop[rPtr[k]];
             if (tc < topDirtyLo) topDirtyLo = tc;
             if (tc > topDirtyHi) topDirtyHi = tc;
             topBuf[tc] += tmp[k];
         }
     } else if constexpr (Mode == 2) {
+        const int32_t* __restrict rPtr = rowIds + r0;
         int k = 0;
-        while (k < cnt && rowIds[r0 + k] < colHi) {
-            x[rowIds[r0 + k]] -= tmp[k];
+        while (k < cnt && rPtr[k] < colHi) {
+            x[rPtr[k]] -= tmp[k];
             ++k;
         }
-        for (; k < cnt; ++k) AtomicSubDouble(&x[rowIds[r0 + k]], tmp[k]);
+        for (; k < cnt; ++k) AtomicSubDouble(&x[rPtr[k]], tmp[k]);
     } else {
-        for (int k = 0; k < cnt; ++k) AtomicSubDouble(&x[rowIds[r0 + k]], tmp[k]);
+        const int32_t* __restrict rPtr = rowIds + r0;
+        for (int k = 0; k < cnt; ++k) AtomicSubDouble(&x[rPtr[k]], tmp[k]);
     }
+}
+
+// Fast direct-register path for tiny m or tiny cnt in L21^T (eliminates uBuf STLF stalls & horizontal reduce overhead)
+inline bool HandleSmallL21TransGather1(int m, int lda, int rBeg, int rEnd, int minVecCnt,
+                                       const double* __restrict panel,
+                                       const int32_t* __restrict rowIds,
+                                       const double* __restrict x,
+                                       double* __restrict wOut) noexcept {
+    const int cnt = rEnd - rBeg;
+    if (cnt <= 0) {
+        std::fill_n(wOut, (size_t)m, 0.0);
+        return true;
+    }
+    const int32_t* __restrict rPtr = rowIds + rBeg;
+    if (m == 1) {
+        const double* __restrict c0 = panel + rBeg;
+        double s0 = 0.0;
+        int k = 0;
+        for (; k + 16 < cnt; ++k) {
+            PrefetchReadT0(&x[rPtr[k + 16]]);
+            s0 += c0[k] * x[rPtr[k]];
+        }
+        for (; k < cnt; ++k) s0 += c0[k] * x[rPtr[k]];
+        wOut[0] = s0;
+        return true;
+    }
+    if (m == 2) {
+        const double* __restrict c0 = panel + rBeg;
+        const double* __restrict c1 = c0 + lda;
+        double s0 = 0.0, s1 = 0.0;
+        int k = 0;
+        for (; k + 16 < cnt; ++k) {
+            PrefetchReadT0(&x[rPtr[k + 16]]);
+            const double xv = x[rPtr[k]];
+            s0 += c0[k] * xv;
+            s1 += c1[k] * xv;
+        }
+        for (; k < cnt; ++k) {
+            const double xv = x[rPtr[k]];
+            s0 += c0[k] * xv;
+            s1 += c1[k] * xv;
+        }
+        wOut[0] = s0;
+        wOut[1] = s1;
+        return true;
+    }
+    if (m == 3 && cnt <= 64) {
+        const double* __restrict c0 = panel + rBeg;
+        const double* __restrict c1 = c0 + lda;
+        const double* __restrict c2 = c1 + lda;
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+        for (int k = 0; k < cnt; ++k) {
+            const double xv = x[rPtr[k]];
+            s0 += c0[k] * xv;
+            s1 += c1[k] * xv;
+            s2 += c2[k] * xv;
+        }
+        wOut[0] = s0; wOut[1] = s1; wOut[2] = s2;
+        return true;
+    }
+    if (m == 4 && cnt <= 64) {
+        const double* __restrict c0 = panel + rBeg;
+        const double* __restrict c1 = c0 + lda;
+        const double* __restrict c2 = c1 + lda;
+        const double* __restrict c3 = c2 + lda;
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        for (int k = 0; k < cnt; ++k) {
+            const double xv = x[rPtr[k]];
+            s0 += c0[k] * xv;
+            s1 += c1[k] * xv;
+            s2 += c2[k] * xv;
+            s3 += c3[k] * xv;
+        }
+        wOut[0] = s0; wOut[1] = s1; wOut[2] = s2; wOut[3] = s3;
+        return true;
+    }
+    if (cnt < minVecCnt && cnt <= 32) {
+        double uSmall[32];
+        for (int k = 0; k < cnt; ++k) uSmall[k] = x[rPtr[k]];
+        int col = 0;
+        for (; col + 4 <= m; col += 4) {
+            const double* __restrict c0 = panel + (size_t)col * lda + rBeg;
+            const double* __restrict c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+            for (int k = 0; k < cnt; ++k) {
+                const double uk = uSmall[k];
+                s0 += c0[k] * uk; s1 += c1[k] * uk; s2 += c2[k] * uk; s3 += c3[k] * uk;
+            }
+            wOut[col + 0] = s0; wOut[col + 1] = s1; wOut[col + 2] = s2; wOut[col + 3] = s3;
+        }
+        for (; col < m; ++col) {
+            const double* __restrict c0 = panel + (size_t)col * lda + rBeg;
+            double s0 = 0.0;
+            for (int k = 0; k < cnt; ++k) s0 += c0[k] * uSmall[k];
+            wOut[col] = s0;
+        }
+        return true;
+    }
+    return false;
 }
 
 template <int Mode>
@@ -240,6 +348,37 @@ inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda, 
     }
 }
 
+inline bool L21GemvTileColOuter1(int m, int lda, int r0, int len,
+                                 const double* __restrict panel, const double* __restrict curX,
+                                 double* __restrict acc) noexcept {
+    bool inited = false;
+    int col = 0;
+    for (; col + 4 <= m; col += 4) {
+        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
+        if (x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0) continue;
+        const double* p0 = panel + (size_t)col * lda + r0;
+        const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
+        if (!inited) {
+            for (int k = 0; k < len; ++k) acc[k] = p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3;
+            inited = true;
+        } else {
+            for (int k = 0; k < len; ++k) acc[k] += p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3;
+        }
+    }
+    for (; col < m; ++col) {
+        const double x0 = curX[col];
+        if (x0 == 0.0) continue;
+        const double* p0 = panel + (size_t)col * lda + r0;
+        if (!inited) {
+            for (int k = 0; k < len; ++k) acc[k] = p0[k] * x0;
+            inited = true;
+        } else {
+            for (int k = 0; k < len; ++k) acc[k] += p0[k] * x0;
+        }
+    }
+    return inited;
+}
+
 template <int Mode>
 void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
                      const double* __restrict panel, const double* __restrict curX,
@@ -248,6 +387,16 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
                      double* __restrict topBuf, int& topDirtyLo, int& topDirtyHi) noexcept {
     if (rBeg >= rEnd) return;
     if (HandleSmallML21Scatter1<Mode>(m, lda, rBeg, rEnd, panel, curX, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi)) {
+        return;
+    }
+    if (m >= 16 && (rEnd - rBeg) >= 128) {
+        alignas(64) double acc[1024];
+        for (int r0 = rBeg; r0 < rEnd; r0 += 1024) {
+            const int len = std::min(1024, rEnd - r0);
+            if (L21GemvTileColOuter1(m, lda, r0, len, panel, curX, acc)) {
+                ScatterTmpChunk1<Mode>(r0, len, acc, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
+            }
+        }
         return;
     }
     alignas(64) double tmp[32];
@@ -572,6 +721,15 @@ inline double Hsum256(__m256d v) noexcept {
     return _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s)));
 }
 
+// Parallel 4-vector horizontal reduction -> [sum(s0), sum(s1), sum(s2), sum(s3)]
+inline __m256d Hsum4x256(__m256d s0, __m256d s1, __m256d s2, __m256d s3) noexcept {
+    __m256d t0 = _mm256_add_pd(_mm256_unpacklo_pd(s0, s1), _mm256_unpackhi_pd(s0, s1));
+    __m256d t1 = _mm256_add_pd(_mm256_unpacklo_pd(s2, s3), _mm256_unpackhi_pd(s2, s3));
+    __m128d r01 = _mm_add_pd(_mm256_castpd256_pd128(t0), _mm256_extractf128_pd(t0, 1));
+    __m128d r23 = _mm_add_pd(_mm256_castpd256_pd128(t1), _mm256_extractf128_pd(t1, 1));
+    return _mm256_insertf128_pd(_mm256_castpd128_pd256(r01), r23, 1);
+}
+
 inline void UnitLowerTrsv1(int m, const double* __restrict panel, int lda, double* __restrict w) noexcept {
     int col = 0;
     for (; col + 4 <= m; col += 4) {
@@ -640,7 +798,9 @@ inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda, 
             s2 = _mm256_fmadd_pd(_mm256_loadu_pd(c2 + row), vx, s2);
             s3 = _mm256_fmadd_pd(_mm256_loadu_pd(c3 + row), vx, s3);
         }
-        double d0 = Hsum256(s0), d1 = Hsum256(s1), d2 = Hsum256(s2), d3 = Hsum256(s3);
+        alignas(32) double d[4];
+        _mm256_store_pd(d, Hsum4x256(s0, s1, s2, s3));
+        double d0 = d[0], d1 = d[1], d2 = d[2], d3 = d[3];
         for (; row < m; ++row) {
             const double xr = x[row];
             d0 += c0[row] * xr; d1 += c1[row] * xr; d2 += c2[row] * xr; d3 += c3[row] * xr;
@@ -663,6 +823,114 @@ inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda, 
     }
 }
 
+// Column-outer L1-tiled GEMV kernel into contiguous output buffer (8 KB tile, col += 8).
+// Eliminates TLB thrashing across large-lda columns while keeping L1 store ratio at 1:8 FMAs (9/16 YMM regs).
+inline bool L21GemvTileColOuter1(int m, int lda, int r0, int len,
+                                 const double* __restrict panel, const double* __restrict curX,
+                                 double* __restrict acc) noexcept {
+    bool inited = false;
+    int col = 0;
+    for (; col + 8 <= m; col += 8) {
+        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
+        const double x4 = curX[col + 4], x5 = curX[col + 5], x6 = curX[col + 6], x7 = curX[col + 7];
+        if (x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0 &&
+            x4 == 0.0 && x5 == 0.0 && x6 == 0.0 && x7 == 0.0) continue;
+        __m256d vx0 = _mm256_set1_pd(x0), vx1 = _mm256_set1_pd(x1);
+        __m256d vx2 = _mm256_set1_pd(x2), vx3 = _mm256_set1_pd(x3);
+        __m256d vx4 = _mm256_set1_pd(x4), vx5 = _mm256_set1_pd(x5);
+        __m256d vx6 = _mm256_set1_pd(x6), vx7 = _mm256_set1_pd(x7);
+        const double* p0 = panel + (size_t)col * lda + r0;
+        const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
+        const double* p4 = p3 + lda, *p5 = p4 + lda, *p6 = p5 + lda, *p7 = p6 + lda;
+        int k = 0;
+        if (!inited) {
+            for (; k + 4 <= len; k += 4) {
+                __m256d a = _mm256_mul_pd(_mm256_loadu_pd(p0 + k), vx0);
+                a = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + k), vx1, a);
+                a = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + k), vx2, a);
+                a = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + k), vx3, a);
+                a = _mm256_fmadd_pd(_mm256_loadu_pd(p4 + k), vx4, a);
+                a = _mm256_fmadd_pd(_mm256_loadu_pd(p5 + k), vx5, a);
+                a = _mm256_fmadd_pd(_mm256_loadu_pd(p6 + k), vx6, a);
+                a = _mm256_fmadd_pd(_mm256_loadu_pd(p7 + k), vx7, a);
+                _mm256_storeu_pd(acc + k, a);
+            }
+            for (; k < len; ++k) {
+                acc[k] = p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3 +
+                         p4[k] * x4 + p5[k] * x5 + p6[k] * x6 + p7[k] * x7;
+            }
+            inited = true;
+        } else {
+            for (; k + 4 <= len; k += 4) {
+                __m256d a = _mm256_loadu_pd(acc + k);
+                a = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + k), vx0, a);
+                a = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + k), vx1, a);
+                a = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + k), vx2, a);
+                a = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + k), vx3, a);
+                a = _mm256_fmadd_pd(_mm256_loadu_pd(p4 + k), vx4, a);
+                a = _mm256_fmadd_pd(_mm256_loadu_pd(p5 + k), vx5, a);
+                a = _mm256_fmadd_pd(_mm256_loadu_pd(p6 + k), vx6, a);
+                a = _mm256_fmadd_pd(_mm256_loadu_pd(p7 + k), vx7, a);
+                _mm256_storeu_pd(acc + k, a);
+            }
+            for (; k < len; ++k) {
+                acc[k] += p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3 +
+                          p4[k] * x4 + p5[k] * x5 + p6[k] * x6 + p7[k] * x7;
+            }
+        }
+    }
+    if (col + 4 <= m) {
+        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
+        if (x0 != 0.0 || x1 != 0.0 || x2 != 0.0 || x3 != 0.0) {
+            __m256d vx0 = _mm256_set1_pd(x0), vx1 = _mm256_set1_pd(x1);
+            __m256d vx2 = _mm256_set1_pd(x2), vx3 = _mm256_set1_pd(x3);
+            const double* p0 = panel + (size_t)col * lda + r0;
+            const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
+            int k = 0;
+            if (!inited) {
+                for (; k + 4 <= len; k += 4) {
+                    __m256d a = _mm256_mul_pd(_mm256_loadu_pd(p0 + k), vx0);
+                    a = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + k), vx1, a);
+                    a = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + k), vx2, a);
+                    a = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + k), vx3, a);
+                    _mm256_storeu_pd(acc + k, a);
+                }
+                for (; k < len; ++k) acc[k] = p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3;
+                inited = true;
+            } else {
+                for (; k + 4 <= len; k += 4) {
+                    __m256d a = _mm256_loadu_pd(acc + k);
+                    a = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + k), vx0, a);
+                    a = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + k), vx1, a);
+                    a = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + k), vx2, a);
+                    a = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + k), vx3, a);
+                    _mm256_storeu_pd(acc + k, a);
+                }
+                for (; k < len; ++k) acc[k] += p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3;
+            }
+        }
+        col += 4;
+    }
+    for (; col < m; ++col) {
+        const double x0 = curX[col];
+        if (x0 == 0.0) continue;
+        __m256d vx0 = _mm256_set1_pd(x0);
+        const double* p0 = panel + (size_t)col * lda + r0;
+        int k = 0;
+        if (!inited) {
+            for (; k + 4 <= len; k += 4) _mm256_storeu_pd(acc + k, _mm256_mul_pd(_mm256_loadu_pd(p0 + k), vx0));
+            for (; k < len; ++k) acc[k] = p0[k] * x0;
+            inited = true;
+        } else {
+            for (; k + 4 <= len; k += 4) {
+                _mm256_storeu_pd(acc + k, _mm256_fmadd_pd(_mm256_loadu_pd(p0 + k), vx0, _mm256_loadu_pd(acc + k)));
+            }
+            for (; k < len; ++k) acc[k] += p0[k] * x0;
+        }
+    }
+    return inited;
+}
+
 template <int Mode>
 void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
                      const double* __restrict panel, const double* __restrict curX,
@@ -671,6 +939,16 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
                      double* __restrict topBuf, int& topDirtyLo, int& topDirtyHi) noexcept {
     if (rBeg >= rEnd) return;
     if (HandleSmallML21Scatter1<Mode>(m, lda, rBeg, rEnd, panel, curX, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi)) {
+        return;
+    }
+    if (m >= 16 && (rEnd - rBeg) >= 128) {
+        alignas(64) double acc[1024];
+        for (int r0 = rBeg; r0 < rEnd; r0 += 1024) {
+            const int len = std::min(1024, rEnd - r0);
+            if (L21GemvTileColOuter1(m, lda, r0, len, panel, curX, acc)) {
+                ScatterTmpChunk1<Mode>(r0, len, acc, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
+            }
+        }
         return;
     }
     alignas(64) double tmp[32];
@@ -783,6 +1061,15 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
                           const double* __restrict curX, double* __restrict outBuf) noexcept {
     const int cnt = lda - m;
     if (cnt <= 0) return;
+    if (m >= 16 && cnt >= 128) {
+        for (int r0 = m; r0 < lda; r0 += 1024) {
+            const int len = std::min(1024, lda - r0);
+            if (!L21GemvTileColOuter1(m, lda, r0, len, panel, curX, outBuf + (r0 - m))) {
+                std::fill_n(outBuf + (r0 - m), (size_t)len, 0.0);
+            }
+        }
+        return;
+    }
     int r0 = m;
     for (; r0 + 32 <= lda; r0 += 32) {
         __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
@@ -866,101 +1153,113 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
 inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
                                 const double* __restrict panel, const int32_t* __restrict rowIds,
                                 const double* __restrict x, double* __restrict uBuf, double* __restrict wOut) noexcept {
+    if (HandleSmallL21TransGather1(m, lda, rBeg, rEnd, 4, panel, rowIds, x, wOut)) {
+        return;
+    }
     const int cnt = rEnd - rBeg;
-    if (cnt <= 0) {
-        std::fill_n(wOut, (size_t)m, 0.0);
-        return;
-    }
-    if (m == 1) {
-        const double* c0 = panel + rBeg;
-        double s0 = 0.0;
-        for (int k = 0; k < cnt; ++k) s0 += c0[k] * x[rowIds[rBeg + k]];
-        wOut[0] = s0;
-        return;
-    }
-    if (m == 2) {
-        const double* c0 = panel + rBeg;
-        const double* c1 = panel + lda + rBeg;
-        double s0 = 0.0, s1 = 0.0;
-        for (int k = 0; k < cnt; ++k) {
-            const double xv = x[rowIds[rBeg + k]];
-            s0 += c0[k] * xv; s1 += c1[k] * xv;
+    constexpr int kBlock = 2048;
+    const int step = (cnt <= kBlock || m <= 16) ? cnt : kBlock;
+    for (int k0 = 0; k0 < cnt; k0 += step) {
+        const int len = std::min(step, cnt - k0);
+        const bool accumulate = (k0 > 0);
+        const int32_t* __restrict rPtr = rowIds + rBeg + k0;
+        // Vector-store gather into uBuf[0..len-1]: matching 32-byte store width eliminates STLF stalls
+        int gk = 0;
+        for (; gk + 4 <= len; gk += 4) {
+            if (gk + 24 < len) {
+                PrefetchReadT0(&x[rPtr[gk + 24]]);
+                PrefetchReadT0(&x[rPtr[gk + 25]]);
+                PrefetchReadT0(&x[rPtr[gk + 26]]);
+                PrefetchReadT0(&x[rPtr[gk + 27]]);
+            }
+            __m256d vg = _mm256_set_pd(x[rPtr[gk + 3]], x[rPtr[gk + 2]], x[rPtr[gk + 1]], x[rPtr[gk + 0]]);
+            _mm256_store_pd(uBuf + gk, vg);
         }
-        wOut[0] = s0; wOut[1] = s1;
-        return;
-    }
-    for (int k = 0; k < cnt; ++k) {
-        if (k + 20 < cnt) PrefetchReadT0(&x[rowIds[rBeg + k + 20]]);
-        uBuf[k] = x[rowIds[rBeg + k]];
-    }
-    int col = 0;
-    for (; col + 8 <= m; col += 8) {
-        const double* c0 = panel + (size_t)(col + 0) * lda + rBeg;
-        const double* c1 = panel + (size_t)(col + 1) * lda + rBeg;
-        const double* c2 = panel + (size_t)(col + 2) * lda + rBeg;
-        const double* c3 = panel + (size_t)(col + 3) * lda + rBeg;
-        const double* c4 = panel + (size_t)(col + 4) * lda + rBeg;
-        const double* c5 = panel + (size_t)(col + 5) * lda + rBeg;
-        const double* c6 = panel + (size_t)(col + 6) * lda + rBeg;
-        const double* c7 = panel + (size_t)(col + 7) * lda + rBeg;
+        for (; gk < len; ++gk) uBuf[gk] = x[rPtr[gk]];
 
-        __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
-        __m256d s2 = _mm256_setzero_pd(), s3 = _mm256_setzero_pd();
-        __m256d s4 = _mm256_setzero_pd(), s5 = _mm256_setzero_pd();
-        __m256d s6 = _mm256_setzero_pd(), s7 = _mm256_setzero_pd();
+        int col = 0;
+        for (; col + 8 <= m; col += 8) {
+            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg + k0;
+            const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
+            const double* c4 = c3 + lda, *c5 = c4 + lda, *c6 = c5 + lda, *c7 = c6 + lda;
 
-        int k = 0;
-        for (; k + 4 <= cnt; k += 4) {
-            __m256d vu = _mm256_load_pd(uBuf + k);
-            s0 = _mm256_fmadd_pd(_mm256_loadu_pd(c0 + k), vu, s0);
-            s1 = _mm256_fmadd_pd(_mm256_loadu_pd(c1 + k), vu, s1);
-            s2 = _mm256_fmadd_pd(_mm256_loadu_pd(c2 + k), vu, s2);
-            s3 = _mm256_fmadd_pd(_mm256_loadu_pd(c3 + k), vu, s3);
-            s4 = _mm256_fmadd_pd(_mm256_loadu_pd(c4 + k), vu, s4);
-            s5 = _mm256_fmadd_pd(_mm256_loadu_pd(c5 + k), vu, s5);
-            s6 = _mm256_fmadd_pd(_mm256_loadu_pd(c6 + k), vu, s6);
-            s7 = _mm256_fmadd_pd(_mm256_loadu_pd(c7 + k), vu, s7);
+            __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
+            __m256d s2 = _mm256_setzero_pd(), s3 = _mm256_setzero_pd();
+            __m256d s4 = _mm256_setzero_pd(), s5 = _mm256_setzero_pd();
+            __m256d s6 = _mm256_setzero_pd(), s7 = _mm256_setzero_pd();
+
+            int k = 0;
+            for (; k + 4 <= len; k += 4) {
+                __m256d vu = _mm256_load_pd(uBuf + k);
+                s0 = _mm256_fmadd_pd(_mm256_loadu_pd(c0 + k), vu, s0);
+                s1 = _mm256_fmadd_pd(_mm256_loadu_pd(c1 + k), vu, s1);
+                s2 = _mm256_fmadd_pd(_mm256_loadu_pd(c2 + k), vu, s2);
+                s3 = _mm256_fmadd_pd(_mm256_loadu_pd(c3 + k), vu, s3);
+                s4 = _mm256_fmadd_pd(_mm256_loadu_pd(c4 + k), vu, s4);
+                s5 = _mm256_fmadd_pd(_mm256_loadu_pd(c5 + k), vu, s5);
+                s6 = _mm256_fmadd_pd(_mm256_loadu_pd(c6 + k), vu, s6);
+                s7 = _mm256_fmadd_pd(_mm256_loadu_pd(c7 + k), vu, s7);
+            }
+            __m256d h0 = Hsum4x256(s0, s1, s2, s3);
+            __m256d h1 = Hsum4x256(s4, s5, s6, s7);
+            if (k < len) {
+                alignas(32) double d[8];
+                _mm256_store_pd(d + 0, h0);
+                _mm256_store_pd(d + 4, h1);
+                for (; k < len; ++k) {
+                    const double uk = uBuf[k];
+                    d[0] += c0[k] * uk; d[1] += c1[k] * uk; d[2] += c2[k] * uk; d[3] += c3[k] * uk;
+                    d[4] += c4[k] * uk; d[5] += c5[k] * uk; d[6] += c6[k] * uk; d[7] += c7[k] * uk;
+                }
+                h0 = _mm256_load_pd(d + 0);
+                h1 = _mm256_load_pd(d + 4);
+            }
+            if (!accumulate) {
+                _mm256_storeu_pd(wOut + col + 0, h0);
+                _mm256_storeu_pd(wOut + col + 4, h1);
+            } else {
+                _mm256_storeu_pd(wOut + col + 0, _mm256_add_pd(_mm256_loadu_pd(wOut + col + 0), h0));
+                _mm256_storeu_pd(wOut + col + 4, _mm256_add_pd(_mm256_loadu_pd(wOut + col + 4), h1));
+            }
         }
-        double d0 = Hsum256(s0), d1 = Hsum256(s1), d2 = Hsum256(s2), d3 = Hsum256(s3);
-        double d4 = Hsum256(s4), d5 = Hsum256(s5), d6 = Hsum256(s6), d7 = Hsum256(s7);
-        for (; k < cnt; ++k) {
-            const double uk = uBuf[k];
-            d0 += c0[k] * uk; d1 += c1[k] * uk; d2 += c2[k] * uk; d3 += c3[k] * uk;
-            d4 += c4[k] * uk; d5 += c5[k] * uk; d6 += c6[k] * uk; d7 += c7[k] * uk;
+        for (; col + 4 <= m; col += 4) {
+            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg + k0;
+            const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
+            __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
+            __m256d s2 = _mm256_setzero_pd(), s3 = _mm256_setzero_pd();
+            int k = 0;
+            for (; k + 4 <= len; k += 4) {
+                __m256d vu = _mm256_load_pd(uBuf + k);
+                s0 = _mm256_fmadd_pd(_mm256_loadu_pd(c0 + k), vu, s0);
+                s1 = _mm256_fmadd_pd(_mm256_loadu_pd(c1 + k), vu, s1);
+                s2 = _mm256_fmadd_pd(_mm256_loadu_pd(c2 + k), vu, s2);
+                s3 = _mm256_fmadd_pd(_mm256_loadu_pd(c3 + k), vu, s3);
+            }
+            __m256d h0 = Hsum4x256(s0, s1, s2, s3);
+            if (k < len) {
+                alignas(32) double d[4];
+                _mm256_store_pd(d, h0);
+                for (; k < len; ++k) {
+                    const double uk = uBuf[k];
+                    d[0] += c0[k] * uk; d[1] += c1[k] * uk; d[2] += c2[k] * uk; d[3] += c3[k] * uk;
+                }
+                h0 = _mm256_load_pd(d);
+            }
+            if (!accumulate) _mm256_storeu_pd(wOut + col, h0);
+            else _mm256_storeu_pd(wOut + col, _mm256_add_pd(_mm256_loadu_pd(wOut + col), h0));
         }
-        wOut[col + 0] = d0; wOut[col + 1] = d1; wOut[col + 2] = d2; wOut[col + 3] = d3;
-        wOut[col + 4] = d4; wOut[col + 5] = d5; wOut[col + 6] = d6; wOut[col + 7] = d7;
-    }
-    for (; col + 4 <= m; col += 4) {
-        const double* c0 = panel + (size_t)(col + 0) * lda + rBeg;
-        const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
-        __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
-        __m256d s2 = _mm256_setzero_pd(), s3 = _mm256_setzero_pd();
-        int k = 0;
-        for (; k + 4 <= cnt; k += 4) {
-            __m256d vu = _mm256_load_pd(uBuf + k);
-            s0 = _mm256_fmadd_pd(_mm256_loadu_pd(c0 + k), vu, s0);
-            s1 = _mm256_fmadd_pd(_mm256_loadu_pd(c1 + k), vu, s1);
-            s2 = _mm256_fmadd_pd(_mm256_loadu_pd(c2 + k), vu, s2);
-            s3 = _mm256_fmadd_pd(_mm256_loadu_pd(c3 + k), vu, s3);
+        for (; col < m; ++col) {
+            const double* c0 = panel + (size_t)col * lda + rBeg + k0;
+            __m256d s0 = _mm256_setzero_pd();
+            int k = 0;
+            for (; k + 4 <= len; k += 4) {
+                s0 = _mm256_fmadd_pd(_mm256_loadu_pd(c0 + k), _mm256_load_pd(uBuf + k), s0);
+            }
+            double d0 = Hsum256(s0);
+            for (; k < len; ++k) d0 += c0[k] * uBuf[k];
+            if (!accumulate) wOut[col] = d0;
+            else wOut[col] += d0;
         }
-        double d0 = Hsum256(s0), d1 = Hsum256(s1), d2 = Hsum256(s2), d3 = Hsum256(s3);
-        for (; k < cnt; ++k) {
-            const double uk = uBuf[k];
-            d0 += c0[k] * uk; d1 += c1[k] * uk; d2 += c2[k] * uk; d3 += c3[k] * uk;
-        }
-        wOut[col + 0] = d0; wOut[col + 1] = d1; wOut[col + 2] = d2; wOut[col + 3] = d3;
-    }
-    for (; col < m; ++col) {
-        const double* c0 = panel + (size_t)col * lda + rBeg;
-        __m256d s0 = _mm256_setzero_pd();
-        int k = 0;
-        for (; k + 4 <= cnt; k += 4) {
-            s0 = _mm256_fmadd_pd(_mm256_loadu_pd(c0 + k), _mm256_load_pd(uBuf + k), s0);
-        }
-        double d0 = Hsum256(s0);
-        for (; k < cnt; ++k) d0 += c0[k] * uBuf[k];
-        wOut[col] = d0;
     }
 }
 
@@ -1377,6 +1676,20 @@ inline SimdKernels MakeAvx2Table() noexcept {
 #endif
 namespace k_avx512 {
 
+// Parallel 4-vector AVX-512F horizontal reduction -> [sum(s0), sum(s1), sum(s2), sum(s3)]
+// Uses only avx512f + avx instructions (no avx512dq/vl required); ~3x fewer instructions than 4x reduce_add_pd.
+inline __m256d Hsum4x512(__m512d s0, __m512d s1, __m512d s2, __m512d s3) noexcept {
+    __m256d a0 = _mm256_add_pd(_mm512_castpd512_pd256(s0), _mm512_extractf64x4_pd(s0, 1));
+    __m256d a1 = _mm256_add_pd(_mm512_castpd512_pd256(s1), _mm512_extractf64x4_pd(s1, 1));
+    __m256d a2 = _mm256_add_pd(_mm512_castpd512_pd256(s2), _mm512_extractf64x4_pd(s2, 1));
+    __m256d a3 = _mm256_add_pd(_mm512_castpd512_pd256(s3), _mm512_extractf64x4_pd(s3, 1));
+    __m256d t0 = _mm256_add_pd(_mm256_unpacklo_pd(a0, a1), _mm256_unpackhi_pd(a0, a1));
+    __m256d t1 = _mm256_add_pd(_mm256_unpacklo_pd(a2, a3), _mm256_unpackhi_pd(a2, a3));
+    __m128d r01 = _mm_add_pd(_mm256_castpd256_pd128(t0), _mm256_extractf128_pd(t0, 1));
+    __m128d r23 = _mm_add_pd(_mm256_castpd256_pd128(t1), _mm256_extractf128_pd(t1, 1));
+    return _mm256_insertf128_pd(_mm256_castpd128_pd256(r01), r23, 1);
+}
+
 inline void UnitLowerTrsv1(int m, const double* __restrict panel, int lda, double* __restrict w) noexcept {
     int col = 0;
     for (; col + 4 <= m; col += 4) {
@@ -1452,8 +1765,9 @@ inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda, 
             s2 = _mm512_fmadd_pd(_mm512_loadu_pd(c2 + row), vx, s2);
             s3 = _mm512_fmadd_pd(_mm512_loadu_pd(c3 + row), vx, s3);
         }
-        double d0 = _mm512_reduce_add_pd(s0), d1 = _mm512_reduce_add_pd(s1);
-        double d2 = _mm512_reduce_add_pd(s2), d3 = _mm512_reduce_add_pd(s3);
+        alignas(32) double d[4];
+        _mm256_store_pd(d, Hsum4x512(s0, s1, s2, s3));
+        double d0 = d[0], d1 = d[1], d2 = d[2], d3 = d[3];
         for (; row < m; ++row) {
             double xr = x[row];
             d0 += c0[row] * xr; d1 += c1[row] * xr; d2 += c2[row] * xr; d3 += c3[row] * xr;
@@ -1476,6 +1790,199 @@ inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda, 
     }
 }
 
+// Column-outer L1-tiled AVX-512 GEMV (8 KB tile, col += 8, k += 16 = 2xZMM):
+// - 8x fewer TLB misses than 128-row kernel (16x vs 64-row) on large-lda dense panels
+// - 8 concurrent 8 KB sequential streams match hardware stream prefetchers
+// - Only 10/32 ZMM regs, 1 L1 load + 1 L1 store per 8 FMAs (zero Ice Lake store-port saturation)
+// - Compact loop body stays 100% inside Decoded uOp Cache
+inline bool L21GemvTileColOuter1(int m, int lda, int r0, int len,
+                                 const double* __restrict panel, const double* __restrict curX,
+                                 double* __restrict acc) noexcept {
+    bool inited = false;
+    int col = 0;
+    for (; col + 8 <= m; col += 8) {
+        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
+        const double x4 = curX[col + 4], x5 = curX[col + 5], x6 = curX[col + 6], x7 = curX[col + 7];
+        if (x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0 &&
+            x4 == 0.0 && x5 == 0.0 && x6 == 0.0 && x7 == 0.0) continue;
+        __m512d vx0 = _mm512_set1_pd(x0), vx1 = _mm512_set1_pd(x1);
+        __m512d vx2 = _mm512_set1_pd(x2), vx3 = _mm512_set1_pd(x3);
+        __m512d vx4 = _mm512_set1_pd(x4), vx5 = _mm512_set1_pd(x5);
+        __m512d vx6 = _mm512_set1_pd(x6), vx7 = _mm512_set1_pd(x7);
+        const double* p0 = panel + (size_t)col * lda + r0;
+        const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
+        const double* p4 = p3 + lda, *p5 = p4 + lda, *p6 = p5 + lda, *p7 = p6 + lda;
+        int k = 0;
+        if (!inited) {
+            for (; k + 16 <= len; k += 16) {
+                __m512d a0 = _mm512_mul_pd(_mm512_loadu_pd(p0 + k), vx0);
+                __m512d a1 = _mm512_mul_pd(_mm512_loadu_pd(p0 + k + 8), vx0);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k), vx1, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k + 8), vx1, a1);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k), vx2, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k + 8), vx2, a1);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k), vx3, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k + 8), vx3, a1);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k), vx4, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k + 8), vx4, a1);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k), vx5, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k + 8), vx5, a1);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k), vx6, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k + 8), vx6, a1);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k), vx7, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k + 8), vx7, a1);
+                _mm512_storeu_pd(acc + k, a0);
+                _mm512_storeu_pd(acc + k + 8, a1);
+            }
+            if (k + 8 <= len) {
+                __m512d a0 = _mm512_mul_pd(_mm512_loadu_pd(p0 + k), vx0);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k), vx1, a0);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k), vx2, a0);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k), vx3, a0);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k), vx4, a0);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k), vx5, a0);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k), vx6, a0);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k), vx7, a0);
+                _mm512_storeu_pd(acc + k, a0);
+                k += 8;
+            }
+            if (k < len) {
+                __mmask8 mask = (__mmask8)((1u << (len - k)) - 1u);
+                __m512d a0 = _mm512_mul_pd(_mm512_maskz_loadu_pd(mask, p0 + k), vx0);
+                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p1 + k), vx1, a0);
+                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p2 + k), vx2, a0);
+                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p3 + k), vx3, a0);
+                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p4 + k), vx4, a0);
+                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p5 + k), vx5, a0);
+                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p6 + k), vx6, a0);
+                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p7 + k), vx7, a0);
+                _mm512_mask_storeu_pd(acc + k, mask, a0);
+            }
+            inited = true;
+        } else {
+            for (; k + 16 <= len; k += 16) {
+                __m512d a0 = _mm512_loadu_pd(acc + k);
+                __m512d a1 = _mm512_loadu_pd(acc + k + 8);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k), vx0, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k + 8), vx0, a1);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k), vx1, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k + 8), vx1, a1);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k), vx2, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k + 8), vx2, a1);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k), vx3, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k + 8), vx3, a1);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k), vx4, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k + 8), vx4, a1);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k), vx5, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k + 8), vx5, a1);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k), vx6, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k + 8), vx6, a1);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k), vx7, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k + 8), vx7, a1);
+                _mm512_storeu_pd(acc + k, a0);
+                _mm512_storeu_pd(acc + k + 8, a1);
+            }
+            if (k + 8 <= len) {
+                __m512d a0 = _mm512_loadu_pd(acc + k);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k), vx0, a0);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k), vx1, a0);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k), vx2, a0);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k), vx3, a0);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k), vx4, a0);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k), vx5, a0);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k), vx6, a0);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k), vx7, a0);
+                _mm512_storeu_pd(acc + k, a0);
+                k += 8;
+            }
+            if (k < len) {
+                __mmask8 mask = (__mmask8)((1u << (len - k)) - 1u);
+                __m512d a0 = _mm512_maskz_loadu_pd(mask, acc + k);
+                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p0 + k), vx0, a0);
+                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p1 + k), vx1, a0);
+                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p2 + k), vx2, a0);
+                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p3 + k), vx3, a0);
+                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p4 + k), vx4, a0);
+                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p5 + k), vx5, a0);
+                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p6 + k), vx6, a0);
+                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p7 + k), vx7, a0);
+                _mm512_mask_storeu_pd(acc + k, mask, a0);
+            }
+        }
+    }
+    if (col + 4 <= m) {
+        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
+        if (x0 != 0.0 || x1 != 0.0 || x2 != 0.0 || x3 != 0.0) {
+            __m512d vx0 = _mm512_set1_pd(x0), vx1 = _mm512_set1_pd(x1);
+            __m512d vx2 = _mm512_set1_pd(x2), vx3 = _mm512_set1_pd(x3);
+            const double* p0 = panel + (size_t)col * lda + r0;
+            const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
+            int k = 0;
+            if (!inited) {
+                for (; k + 8 <= len; k += 8) {
+                    __m512d a0 = _mm512_mul_pd(_mm512_loadu_pd(p0 + k), vx0);
+                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k), vx1, a0);
+                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k), vx2, a0);
+                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k), vx3, a0);
+                    _mm512_storeu_pd(acc + k, a0);
+                }
+                if (k < len) {
+                    __mmask8 mask = (__mmask8)((1u << (len - k)) - 1u);
+                    __m512d a0 = _mm512_mul_pd(_mm512_maskz_loadu_pd(mask, p0 + k), vx0);
+                    a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p1 + k), vx1, a0);
+                    a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p2 + k), vx2, a0);
+                    a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p3 + k), vx3, a0);
+                    _mm512_mask_storeu_pd(acc + k, mask, a0);
+                }
+                inited = true;
+            } else {
+                for (; k + 8 <= len; k += 8) {
+                    __m512d a0 = _mm512_loadu_pd(acc + k);
+                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k), vx0, a0);
+                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k), vx1, a0);
+                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k), vx2, a0);
+                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k), vx3, a0);
+                    _mm512_storeu_pd(acc + k, a0);
+                }
+                if (k < len) {
+                    __mmask8 mask = (__mmask8)((1u << (len - k)) - 1u);
+                    __m512d a0 = _mm512_maskz_loadu_pd(mask, acc + k);
+                    a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p0 + k), vx0, a0);
+                    a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p1 + k), vx1, a0);
+                    a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p2 + k), vx2, a0);
+                    a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p3 + k), vx3, a0);
+                    _mm512_mask_storeu_pd(acc + k, mask, a0);
+                }
+            }
+        }
+        col += 4;
+    }
+    for (; col < m; ++col) {
+        const double x0 = curX[col];
+        if (x0 == 0.0) continue;
+        __m512d vx0 = _mm512_set1_pd(x0);
+        const double* p0 = panel + (size_t)col * lda + r0;
+        int k = 0;
+        if (!inited) {
+            for (; k + 8 <= len; k += 8) _mm512_storeu_pd(acc + k, _mm512_mul_pd(_mm512_loadu_pd(p0 + k), vx0));
+            if (k < len) {
+                __mmask8 mask = (__mmask8)((1u << (len - k)) - 1u);
+                _mm512_mask_storeu_pd(acc + k, mask, _mm512_mul_pd(_mm512_maskz_loadu_pd(mask, p0 + k), vx0));
+            }
+            inited = true;
+        } else {
+            for (; k + 8 <= len; k += 8) {
+                _mm512_storeu_pd(acc + k, _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k), vx0, _mm512_loadu_pd(acc + k)));
+            }
+            if (k < len) {
+                __mmask8 mask = (__mmask8)((1u << (len - k)) - 1u);
+                _mm512_mask_storeu_pd(acc + k, mask, _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p0 + k), vx0, _mm512_maskz_loadu_pd(mask, acc + k)));
+            }
+        }
+    }
+    return inited;
+}
+
 template <int Mode>
 void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
                      const double* __restrict panel, const double* __restrict curX,
@@ -1486,130 +1993,18 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
     if (HandleSmallML21Scatter1<Mode>(m, lda, rBeg, rEnd, panel, curX, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi)) {
         return;
     }
-    alignas(64) double tmp[128];
-    int r0 = rBeg;
-    // Pure-register 128-row x 4-col AVX-512 kernel (16 ZMM accumulators + 4 broadcasts = 20 of 32 ZMM regs):
-    // Zero L1 store spills inside the column loop, 1 KB sequential stream per column (2x fewer TLB lookups than 64-row).
-    for (; r0 + 128 <= rEnd; r0 += 128) {
-        __m512d a0  = _mm512_setzero_pd(), a1  = _mm512_setzero_pd();
-        __m512d a2  = _mm512_setzero_pd(), a3  = _mm512_setzero_pd();
-        __m512d a4  = _mm512_setzero_pd(), a5  = _mm512_setzero_pd();
-        __m512d a6  = _mm512_setzero_pd(), a7  = _mm512_setzero_pd();
-        __m512d a8  = _mm512_setzero_pd(), a9  = _mm512_setzero_pd();
-        __m512d a10 = _mm512_setzero_pd(), a11 = _mm512_setzero_pd();
-        __m512d a12 = _mm512_setzero_pd(), a13 = _mm512_setzero_pd();
-        __m512d a14 = _mm512_setzero_pd(), a15 = _mm512_setzero_pd();
-
-        int col = 0;
-        for (; col + 4 <= m; col += 4) {
-            const double x0 = curX[col + 0], x1 = curX[col + 1];
-            const double x2 = curX[col + 2], x3 = curX[col + 3];
-            if (x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0) continue;
-            __m512d vx0 = _mm512_set1_pd(x0), vx1 = _mm512_set1_pd(x1);
-            __m512d vx2 = _mm512_set1_pd(x2), vx3 = _mm512_set1_pd(x3);
-            const double* p0 = panel + (size_t)col * lda + r0;
-            const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
-
-            a0  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +   0), vx0, a0);
-            a1  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +   8), vx0, a1);
-            a2  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  16), vx0, a2);
-            a3  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  24), vx0, a3);
-            a4  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  32), vx0, a4);
-            a5  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  40), vx0, a5);
-            a6  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  48), vx0, a6);
-            a7  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  56), vx0, a7);
-            a8  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  64), vx0, a8);
-            a9  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  72), vx0, a9);
-            a10 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  80), vx0, a10);
-            a11 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  88), vx0, a11);
-            a12 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  96), vx0, a12);
-            a13 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + 104), vx0, a13);
-            a14 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + 112), vx0, a14);
-            a15 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + 120), vx0, a15);
-
-            a0  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +   0), vx1, a0);
-            a1  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +   8), vx1, a1);
-            a2  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  16), vx1, a2);
-            a3  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  24), vx1, a3);
-            a4  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  32), vx1, a4);
-            a5  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  40), vx1, a5);
-            a6  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  48), vx1, a6);
-            a7  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  56), vx1, a7);
-            a8  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  64), vx1, a8);
-            a9  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  72), vx1, a9);
-            a10 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  80), vx1, a10);
-            a11 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  88), vx1, a11);
-            a12 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  96), vx1, a12);
-            a13 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + 104), vx1, a13);
-            a14 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + 112), vx1, a14);
-            a15 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + 120), vx1, a15);
-
-            a0  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +   0), vx2, a0);
-            a1  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +   8), vx2, a1);
-            a2  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  16), vx2, a2);
-            a3  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  24), vx2, a3);
-            a4  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  32), vx2, a4);
-            a5  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  40), vx2, a5);
-            a6  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  48), vx2, a6);
-            a7  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  56), vx2, a7);
-            a8  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  64), vx2, a8);
-            a9  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  72), vx2, a9);
-            a10 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  80), vx2, a10);
-            a11 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  88), vx2, a11);
-            a12 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  96), vx2, a12);
-            a13 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + 104), vx2, a13);
-            a14 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + 112), vx2, a14);
-            a15 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + 120), vx2, a15);
-
-            a0  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +   0), vx3, a0);
-            a1  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +   8), vx3, a1);
-            a2  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  16), vx3, a2);
-            a3  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  24), vx3, a3);
-            a4  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  32), vx3, a4);
-            a5  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  40), vx3, a5);
-            a6  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  48), vx3, a6);
-            a7  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  56), vx3, a7);
-            a8  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  64), vx3, a8);
-            a9  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  72), vx3, a9);
-            a10 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  80), vx3, a10);
-            a11 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  88), vx3, a11);
-            a12 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  96), vx3, a12);
-            a13 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + 104), vx3, a13);
-            a14 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + 112), vx3, a14);
-            a15 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + 120), vx3, a15);
+    if (m >= 16 && (rEnd - rBeg) >= 128) {
+        alignas(64) double acc[1024];
+        for (int r0 = rBeg; r0 < rEnd; r0 += 1024) {
+            const int len = std::min(1024, rEnd - r0);
+            if (L21GemvTileColOuter1(m, lda, r0, len, panel, curX, acc)) {
+                ScatterTmpChunk1<Mode>(r0, len, acc, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
+            }
         }
-        for (; col < m; ++col) {
-            const double x0 = curX[col];
-            if (x0 == 0.0) continue;
-            __m512d vx0 = _mm512_set1_pd(x0);
-            const double* p0 = panel + (size_t)col * lda + r0;
-            a0  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +   0), vx0, a0);
-            a1  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +   8), vx0, a1);
-            a2  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  16), vx0, a2);
-            a3  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  24), vx0, a3);
-            a4  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  32), vx0, a4);
-            a5  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  40), vx0, a5);
-            a6  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  48), vx0, a6);
-            a7  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  56), vx0, a7);
-            a8  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  64), vx0, a8);
-            a9  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  72), vx0, a9);
-            a10 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  80), vx0, a10);
-            a11 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  88), vx0, a11);
-            a12 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  96), vx0, a12);
-            a13 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + 104), vx0, a13);
-            a14 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + 112), vx0, a14);
-            a15 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + 120), vx0, a15);
-        }
-        _mm512_store_pd(tmp +   0, a0);  _mm512_store_pd(tmp +   8, a1);
-        _mm512_store_pd(tmp +  16, a2);  _mm512_store_pd(tmp +  24, a3);
-        _mm512_store_pd(tmp +  32, a4);  _mm512_store_pd(tmp +  40, a5);
-        _mm512_store_pd(tmp +  48, a6);  _mm512_store_pd(tmp +  56, a7);
-        _mm512_store_pd(tmp +  64, a8);  _mm512_store_pd(tmp +  72, a9);
-        _mm512_store_pd(tmp +  80, a10); _mm512_store_pd(tmp +  88, a11);
-        _mm512_store_pd(tmp +  96, a12); _mm512_store_pd(tmp + 104, a13);
-        _mm512_store_pd(tmp + 112, a14); _mm512_store_pd(tmp + 120, a15);
-        ScatterTmpChunk1<Mode>(r0, 128, tmp, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
+        return;
     }
+    alignas(64) double tmp[64];
+    int r0 = rBeg;
     for (; r0 + 64 <= rEnd; r0 += 64) {
         __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd();
         __m512d a2 = _mm512_setzero_pd(), a3 = _mm512_setzero_pd();
@@ -1744,6 +2139,15 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
         for (; k < cnt; ++k) outBuf[k] = c0[k] * x0;
         return;
     }
+    if (m >= 16 && cnt >= 128) {
+        for (int r0 = m; r0 < lda; r0 += 1024) {
+            const int len = std::min(1024, lda - r0);
+            if (!L21GemvTileColOuter1(m, lda, r0, len, panel, curX, outBuf + (r0 - m))) {
+                std::fill_n(outBuf + (r0 - m), (size_t)len, 0.0);
+            }
+        }
+        return;
+    }
     int r0 = m;
     for (; r0 + 64 <= lda; r0 += 64) {
         __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd();
@@ -1831,52 +2235,55 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
 inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
                                 const double* __restrict panel, const int32_t* __restrict rowIds,
                                 const double* __restrict x, double* __restrict uBuf, double* __restrict wOut) noexcept {
+    if (HandleSmallL21TransGather1(m, lda, rBeg, rEnd, 8, panel, rowIds, x, wOut)) {
+        return;
+    }
     const int cnt = rEnd - rBeg;
-    if (cnt <= 0) {
-        std::fill_n(wOut, (size_t)m, 0.0);
-        return;
-    }
-    if (m == 1) {
-        const double* c0 = panel + rBeg;
-        double s0 = 0.0;
-        for (int k = 0; k < cnt; ++k) s0 += c0[k] * x[rowIds[rBeg + k]];
-        wOut[0] = s0;
-        return;
-    }
-    if (m == 2) {
-        const double* c0 = panel + rBeg;
-        const double* c1 = panel + lda + rBeg;
-        double s0 = 0.0, s1 = 0.0;
-        for (int k = 0; k < cnt; ++k) {
-            const double xv = x[rowIds[rBeg + k]];
-            s0 += c0[k] * xv; s1 += c1[k] * xv;
+    constexpr int kBlock = 2048;
+    const int step = (cnt <= kBlock || m <= 16) ? cnt : kBlock;
+    for (int k0 = 0; k0 < cnt; k0 += step) {
+        const int len = std::min(step, cnt - k0);
+        const bool accumulate = (k0 > 0);
+        const int32_t* __restrict rPtr = rowIds + rBeg + k0;
+        // Vector-store 64-byte gather into uBuf[0..len-1]: eliminates Store-To-Load Forwarding (STLF) stalls!
+        int gk = 0;
+        for (; gk + 8 <= len; gk += 8) {
+            if (gk + 24 < len) {
+                PrefetchReadT0(&x[rPtr[gk + 24]]);
+                PrefetchReadT0(&x[rPtr[gk + 25]]);
+                PrefetchReadT0(&x[rPtr[gk + 26]]);
+                PrefetchReadT0(&x[rPtr[gk + 27]]);
+                PrefetchReadT0(&x[rPtr[gk + 28]]);
+                PrefetchReadT0(&x[rPtr[gk + 29]]);
+                PrefetchReadT0(&x[rPtr[gk + 30]]);
+                PrefetchReadT0(&x[rPtr[gk + 31]]);
+            }
+            __m512d vg = _mm512_set_pd(
+                x[rPtr[gk + 7]], x[rPtr[gk + 6]], x[rPtr[gk + 5]], x[rPtr[gk + 4]],
+                x[rPtr[gk + 3]], x[rPtr[gk + 2]], x[rPtr[gk + 1]], x[rPtr[gk + 0]]);
+            _mm512_store_pd(uBuf + gk, vg);
         }
-        wOut[0] = s0; wOut[1] = s1;
-        return;
-    }
-    for (int k = 0; k < cnt; ++k) {
-        if (k + 20 < cnt) PrefetchReadT0(&x[rowIds[rBeg + k + 20]]);
-        uBuf[k] = x[rowIds[rBeg + k]];
-    }
-    auto runSlice = [&](int k0, int kEnd, bool accumulate) noexcept {
+        if (gk < len) {
+            const int rem = len - gk;
+            __mmask8 mask = (__mmask8)((1u << rem) - 1u);
+            double tail[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            for (int t = 0; t < rem; ++t) tail[t] = x[rPtr[gk + t]];
+            _mm512_mask_storeu_pd(uBuf + gk, mask, _mm512_loadu_pd(tail));
+        }
+
         int col = 0;
         for (; col + 8 <= m; col += 8) {
-            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg;
-            const double* c1 = panel + (size_t)(col + 1) * lda + rBeg;
-            const double* c2 = panel + (size_t)(col + 2) * lda + rBeg;
-            const double* c3 = panel + (size_t)(col + 3) * lda + rBeg;
-            const double* c4 = panel + (size_t)(col + 4) * lda + rBeg;
-            const double* c5 = panel + (size_t)(col + 5) * lda + rBeg;
-            const double* c6 = panel + (size_t)(col + 6) * lda + rBeg;
-            const double* c7 = panel + (size_t)(col + 7) * lda + rBeg;
+            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg + k0;
+            const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
+            const double* c4 = c3 + lda, *c5 = c4 + lda, *c6 = c5 + lda, *c7 = c6 + lda;
 
             __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
             __m512d s2 = _mm512_setzero_pd(), s3 = _mm512_setzero_pd();
             __m512d s4 = _mm512_setzero_pd(), s5 = _mm512_setzero_pd();
             __m512d s6 = _mm512_setzero_pd(), s7 = _mm512_setzero_pd();
 
-            int k = k0;
-            for (; k + 8 <= kEnd; k += 8) {
+            int k = 0;
+            for (; k + 8 <= len; k += 8) {
                 __m512d vu = _mm512_load_pd(uBuf + k);
                 s0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0 + k), vu, s0);
                 s1 = _mm512_fmadd_pd(_mm512_loadu_pd(c1 + k), vu, s1);
@@ -1887,8 +2294,8 @@ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
                 s6 = _mm512_fmadd_pd(_mm512_loadu_pd(c6 + k), vu, s6);
                 s7 = _mm512_fmadd_pd(_mm512_loadu_pd(c7 + k), vu, s7);
             }
-            if (k < kEnd) {
-                __mmask8 mask = (__mmask8)((1u << (kEnd - k)) - 1u);
+            if (k < len) {
+                __mmask8 mask = (__mmask8)((1u << (len - k)) - 1u);
                 __m512d vu = _mm512_maskz_load_pd(mask, uBuf + k);
                 s0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c0 + k), vu, s0);
                 s1 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c1 + k), vu, s1);
@@ -1899,63 +2306,50 @@ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
                 s6 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c6 + k), vu, s6);
                 s7 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c7 + k), vu, s7);
             }
+            __m256d h0 = Hsum4x512(s0, s1, s2, s3);
+            __m256d h1 = Hsum4x512(s4, s5, s6, s7);
             if (!accumulate) {
-                wOut[col + 0] = _mm512_reduce_add_pd(s0); wOut[col + 1] = _mm512_reduce_add_pd(s1);
-                wOut[col + 2] = _mm512_reduce_add_pd(s2); wOut[col + 3] = _mm512_reduce_add_pd(s3);
-                wOut[col + 4] = _mm512_reduce_add_pd(s4); wOut[col + 5] = _mm512_reduce_add_pd(s5);
-                wOut[col + 6] = _mm512_reduce_add_pd(s6); wOut[col + 7] = _mm512_reduce_add_pd(s7);
+                _mm256_storeu_pd(wOut + col + 0, h0);
+                _mm256_storeu_pd(wOut + col + 4, h1);
             } else {
-                wOut[col + 0] += _mm512_reduce_add_pd(s0); wOut[col + 1] += _mm512_reduce_add_pd(s1);
-                wOut[col + 2] += _mm512_reduce_add_pd(s2); wOut[col + 3] += _mm512_reduce_add_pd(s3);
-                wOut[col + 4] += _mm512_reduce_add_pd(s4); wOut[col + 5] += _mm512_reduce_add_pd(s5);
-                wOut[col + 6] += _mm512_reduce_add_pd(s6); wOut[col + 7] += _mm512_reduce_add_pd(s7);
+                _mm256_storeu_pd(wOut + col + 0, _mm256_add_pd(_mm256_loadu_pd(wOut + col + 0), h0));
+                _mm256_storeu_pd(wOut + col + 4, _mm256_add_pd(_mm256_loadu_pd(wOut + col + 4), h1));
             }
         }
         for (; col + 4 <= m; col += 4) {
-            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg;
+            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg + k0;
             const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
             __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
             __m512d s2 = _mm512_setzero_pd(), s3 = _mm512_setzero_pd();
-            int k = k0;
-            for (; k + 8 <= kEnd; k += 8) {
+            int k = 0;
+            for (; k + 8 <= len; k += 8) {
                 __m512d vu = _mm512_load_pd(uBuf + k);
                 s0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0 + k), vu, s0);
                 s1 = _mm512_fmadd_pd(_mm512_loadu_pd(c1 + k), vu, s1);
                 s2 = _mm512_fmadd_pd(_mm512_loadu_pd(c2 + k), vu, s2);
                 s3 = _mm512_fmadd_pd(_mm512_loadu_pd(c3 + k), vu, s3);
             }
-            if (k < kEnd) {
-                __mmask8 mask = (__mmask8)((1u << (kEnd - k)) - 1u);
+            if (k < len) {
+                __mmask8 mask = (__mmask8)((1u << (len - k)) - 1u);
                 __m512d vu = _mm512_maskz_load_pd(mask, uBuf + k);
                 s0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c0 + k), vu, s0);
                 s1 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c1 + k), vu, s1);
                 s2 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c2 + k), vu, s2);
                 s3 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c3 + k), vu, s3);
             }
-            if (!accumulate) {
-                wOut[col + 0] = _mm512_reduce_add_pd(s0); wOut[col + 1] = _mm512_reduce_add_pd(s1);
-                wOut[col + 2] = _mm512_reduce_add_pd(s2); wOut[col + 3] = _mm512_reduce_add_pd(s3);
-            } else {
-                wOut[col + 0] += _mm512_reduce_add_pd(s0); wOut[col + 1] += _mm512_reduce_add_pd(s1);
-                wOut[col + 2] += _mm512_reduce_add_pd(s2); wOut[col + 3] += _mm512_reduce_add_pd(s3);
-            }
+            __m256d h0 = Hsum4x512(s0, s1, s2, s3);
+            if (!accumulate) _mm256_storeu_pd(wOut + col, h0);
+            else _mm256_storeu_pd(wOut + col, _mm256_add_pd(_mm256_loadu_pd(wOut + col), h0));
         }
         for (; col < m; ++col) {
-            const double* c0 = panel + (size_t)col * lda + rBeg;
+            const double* c0 = panel + (size_t)col * lda + rBeg + k0;
             __m512d s0 = _mm512_setzero_pd();
-            int k = k0;
-            for (; k + 8 <= kEnd; k += 8) s0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0 + k), _mm512_load_pd(uBuf + k), s0);
+            int k = 0;
+            for (; k + 8 <= len; k += 8) s0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0 + k), _mm512_load_pd(uBuf + k), s0);
             double d0 = _mm512_reduce_add_pd(s0);
-            for (; k < kEnd; ++k) d0 += c0[k] * uBuf[k];
+            for (; k < len; ++k) d0 += c0[k] * uBuf[k];
             if (!accumulate) wOut[col] = d0;
             else wOut[col] += d0;
-        }
-    };
-    if (cnt <= 2048 || m <= 16) {
-        runSlice(0, cnt, false);
-    } else {
-        for (int k0 = 0; k0 < cnt; k0 += 2048) {
-            runSlice(k0, std::min(k0 + 2048, cnt), k0 > 0);
         }
     }
 }
@@ -2488,6 +2882,116 @@ inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda, 
     }
 }
 
+// Column-outer L1-tiled ARM64 NEON GEMV (8 KB tile, col += 8, k += 4 = 2xV):
+// 64x fewer TLB misses than 16-row kernel on large-lda dense panels; 10/32 V regs, zero spills.
+inline bool L21GemvTileColOuter1(int m, int lda, int r0, int len,
+                                 const double* __restrict panel, const double* __restrict curX,
+                                 double* __restrict acc) noexcept {
+    bool inited = false;
+    int col = 0;
+    for (; col + 8 <= m; col += 8) {
+        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
+        const double x4 = curX[col + 4], x5 = curX[col + 5], x6 = curX[col + 6], x7 = curX[col + 7];
+        if (x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0 &&
+            x4 == 0.0 && x5 == 0.0 && x6 == 0.0 && x7 == 0.0) continue;
+        float64x2_t vx0 = vdupq_n_f64(x0), vx1 = vdupq_n_f64(x1);
+        float64x2_t vx2 = vdupq_n_f64(x2), vx3 = vdupq_n_f64(x3);
+        float64x2_t vx4 = vdupq_n_f64(x4), vx5 = vdupq_n_f64(x5);
+        float64x2_t vx6 = vdupq_n_f64(x6), vx7 = vdupq_n_f64(x7);
+        const double* p0 = panel + (size_t)col * lda + r0;
+        const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
+        const double* p4 = p3 + lda, *p5 = p4 + lda, *p6 = p5 + lda, *p7 = p6 + lda;
+        int k = 0;
+        if (!inited) {
+            for (; k + 4 <= len; k += 4) {
+                float64x2_t a0 = vmulq_f64(vld1q_f64(p0 + k), vx0);
+                float64x2_t a1 = vmulq_f64(vld1q_f64(p0 + k + 2), vx0);
+                a0 = vfmaq_f64(a0, vld1q_f64(p1 + k), vx1); a1 = vfmaq_f64(a1, vld1q_f64(p1 + k + 2), vx1);
+                a0 = vfmaq_f64(a0, vld1q_f64(p2 + k), vx2); a1 = vfmaq_f64(a1, vld1q_f64(p2 + k + 2), vx2);
+                a0 = vfmaq_f64(a0, vld1q_f64(p3 + k), vx3); a1 = vfmaq_f64(a1, vld1q_f64(p3 + k + 2), vx3);
+                a0 = vfmaq_f64(a0, vld1q_f64(p4 + k), vx4); a1 = vfmaq_f64(a1, vld1q_f64(p4 + k + 2), vx4);
+                a0 = vfmaq_f64(a0, vld1q_f64(p5 + k), vx5); a1 = vfmaq_f64(a1, vld1q_f64(p5 + k + 2), vx5);
+                a0 = vfmaq_f64(a0, vld1q_f64(p6 + k), vx6); a1 = vfmaq_f64(a1, vld1q_f64(p6 + k + 2), vx6);
+                a0 = vfmaq_f64(a0, vld1q_f64(p7 + k), vx7); a1 = vfmaq_f64(a1, vld1q_f64(p7 + k + 2), vx7);
+                vst1q_f64(acc + k, a0);
+                vst1q_f64(acc + k + 2, a1);
+            }
+            for (; k < len; ++k) {
+                acc[k] = p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3 +
+                         p4[k] * x4 + p5[k] * x5 + p6[k] * x6 + p7[k] * x7;
+            }
+            inited = true;
+        } else {
+            for (; k + 4 <= len; k += 4) {
+                float64x2_t a0 = vld1q_f64(acc + k);
+                float64x2_t a1 = vld1q_f64(acc + k + 2);
+                a0 = vfmaq_f64(a0, vld1q_f64(p0 + k), vx0); a1 = vfmaq_f64(a1, vld1q_f64(p0 + k + 2), vx0);
+                a0 = vfmaq_f64(a0, vld1q_f64(p1 + k), vx1); a1 = vfmaq_f64(a1, vld1q_f64(p1 + k + 2), vx1);
+                a0 = vfmaq_f64(a0, vld1q_f64(p2 + k), vx2); a1 = vfmaq_f64(a1, vld1q_f64(p2 + k + 2), vx2);
+                a0 = vfmaq_f64(a0, vld1q_f64(p3 + k), vx3); a1 = vfmaq_f64(a1, vld1q_f64(p3 + k + 2), vx3);
+                a0 = vfmaq_f64(a0, vld1q_f64(p4 + k), vx4); a1 = vfmaq_f64(a1, vld1q_f64(p4 + k + 2), vx4);
+                a0 = vfmaq_f64(a0, vld1q_f64(p5 + k), vx5); a1 = vfmaq_f64(a1, vld1q_f64(p5 + k + 2), vx5);
+                a0 = vfmaq_f64(a0, vld1q_f64(p6 + k), vx6); a1 = vfmaq_f64(a1, vld1q_f64(p6 + k + 2), vx6);
+                a0 = vfmaq_f64(a0, vld1q_f64(p7 + k), vx7); a1 = vfmaq_f64(a1, vld1q_f64(p7 + k + 2), vx7);
+                vst1q_f64(acc + k, a0);
+                vst1q_f64(acc + k + 2, a1);
+            }
+            for (; k < len; ++k) {
+                acc[k] += p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3 +
+                          p4[k] * x4 + p5[k] * x5 + p6[k] * x6 + p7[k] * x7;
+            }
+        }
+    }
+    if (col + 4 <= m) {
+        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
+        if (x0 != 0.0 || x1 != 0.0 || x2 != 0.0 || x3 != 0.0) {
+            float64x2_t vx0 = vdupq_n_f64(x0), vx1 = vdupq_n_f64(x1);
+            float64x2_t vx2 = vdupq_n_f64(x2), vx3 = vdupq_n_f64(x3);
+            const double* p0 = panel + (size_t)col * lda + r0;
+            const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
+            int k = 0;
+            if (!inited) {
+                for (; k + 2 <= len; k += 2) {
+                    float64x2_t a0 = vmulq_f64(vld1q_f64(p0 + k), vx0);
+                    a0 = vfmaq_f64(a0, vld1q_f64(p1 + k), vx1);
+                    a0 = vfmaq_f64(a0, vld1q_f64(p2 + k), vx2);
+                    a0 = vfmaq_f64(a0, vld1q_f64(p3 + k), vx3);
+                    vst1q_f64(acc + k, a0);
+                }
+                for (; k < len; ++k) acc[k] = p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3;
+                inited = true;
+            } else {
+                for (; k + 2 <= len; k += 2) {
+                    float64x2_t a0 = vld1q_f64(acc + k);
+                    a0 = vfmaq_f64(a0, vld1q_f64(p0 + k), vx0);
+                    a0 = vfmaq_f64(a0, vld1q_f64(p1 + k), vx1);
+                    a0 = vfmaq_f64(a0, vld1q_f64(p2 + k), vx2);
+                    a0 = vfmaq_f64(a0, vld1q_f64(p3 + k), vx3);
+                    vst1q_f64(acc + k, a0);
+                }
+                for (; k < len; ++k) acc[k] += p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3;
+            }
+        }
+        col += 4;
+    }
+    for (; col < m; ++col) {
+        const double x0 = curX[col];
+        if (x0 == 0.0) continue;
+        float64x2_t vx0 = vdupq_n_f64(x0);
+        const double* p0 = panel + (size_t)col * lda + r0;
+        int k = 0;
+        if (!inited) {
+            for (; k + 2 <= len; k += 2) vst1q_f64(acc + k, vmulq_f64(vld1q_f64(p0 + k), vx0));
+            if (k < len) acc[k] = p0[k] * x0;
+            inited = true;
+        } else {
+            for (; k + 2 <= len; k += 2) vst1q_f64(acc + k, vfmaq_f64(vld1q_f64(acc + k), vld1q_f64(p0 + k), vx0));
+            if (k < len) acc[k] += p0[k] * x0;
+        }
+    }
+    return inited;
+}
+
 template <int Mode>
 void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
                      const double* __restrict panel, const double* __restrict curX,
@@ -2496,6 +3000,16 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
                      double* __restrict topBuf, int& topDirtyLo, int& topDirtyHi) noexcept {
     if (rBeg >= rEnd) return;
     if (HandleSmallML21Scatter1<Mode>(m, lda, rBeg, rEnd, panel, curX, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi)) {
+        return;
+    }
+    if (m >= 16 && (rEnd - rBeg) >= 128) {
+        alignas(64) double acc[1024];
+        for (int r0 = rBeg; r0 < rEnd; r0 += 1024) {
+            const int len = std::min(1024, rEnd - r0);
+            if (L21GemvTileColOuter1(m, lda, r0, len, panel, curX, acc)) {
+                ScatterTmpChunk1<Mode>(r0, len, acc, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
+            }
+        }
         return;
     }
     alignas(64) double tmp[16];
@@ -2564,6 +3078,15 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
                           const double* __restrict curX, double* __restrict outBuf) noexcept {
     const int cnt = lda - m;
     if (cnt <= 0) return;
+    if (m >= 16 && cnt >= 128) {
+        for (int r0 = m; r0 < lda; r0 += 1024) {
+            const int len = std::min(1024, lda - r0);
+            if (!L21GemvTileColOuter1(m, lda, r0, len, panel, curX, outBuf + (r0 - m))) {
+                std::fill_n(outBuf + (r0 - m), (size_t)len, 0.0);
+            }
+        }
+        return;
+    }
     int r0 = m;
     for (; r0 + 16 <= lda; r0 += 16) {
         float64x2_t a0 = vdupq_n_f64(0.0), a1 = vdupq_n_f64(0.0);
@@ -2620,55 +3143,84 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
 inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
                                 const double* __restrict panel, const int32_t* __restrict rowIds,
                                 const double* __restrict x, double* __restrict uBuf, double* __restrict wOut) noexcept {
+    if (HandleSmallL21TransGather1(m, lda, rBeg, rEnd, 4, panel, rowIds, x, wOut)) {
+        return;
+    }
     const int cnt = rEnd - rBeg;
-    if (cnt <= 0) {
-        std::fill_n(wOut, (size_t)m, 0.0);
-        return;
-    }
-    if (m == 1) {
-        const double* c0 = panel + rBeg;
-        double s0 = 0.0;
-        for (int k = 0; k < cnt; ++k) s0 += c0[k] * x[rowIds[rBeg + k]];
-        wOut[0] = s0;
-        return;
-    }
-    for (int k = 0; k < cnt; ++k) {
-        if (k + 20 < cnt) PrefetchReadT0(&x[rowIds[rBeg + k + 20]]);
-        uBuf[k] = x[rowIds[rBeg + k]];
-    }
-    int col = 0;
-    for (; col + 8 <= m; col += 8) {
-        const double* c0 = panel + (size_t)(col + 0) * lda + rBeg;
-        const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
-        const double* c4 = c3 + lda, *c5 = c4 + lda, *c6 = c5 + lda, *c7 = c6 + lda;
-        float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0), s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
-        float64x2_t s4 = vdupq_n_f64(0.0), s5 = vdupq_n_f64(0.0), s6 = vdupq_n_f64(0.0), s7 = vdupq_n_f64(0.0);
-        int k = 0;
-        for (; k + 2 <= cnt; k += 2) {
-            float64x2_t vu = vld1q_f64(uBuf + k);
-            s0 = vfmaq_f64(s0, vld1q_f64(c0 + k), vu); s1 = vfmaq_f64(s1, vld1q_f64(c1 + k), vu);
-            s2 = vfmaq_f64(s2, vld1q_f64(c2 + k), vu); s3 = vfmaq_f64(s3, vld1q_f64(c3 + k), vu);
-            s4 = vfmaq_f64(s4, vld1q_f64(c4 + k), vu); s5 = vfmaq_f64(s5, vld1q_f64(c5 + k), vu);
-            s6 = vfmaq_f64(s6, vld1q_f64(c6 + k), vu); s7 = vfmaq_f64(s7, vld1q_f64(c7 + k), vu);
+    constexpr int kBlock = 2048;
+    const int step = (cnt <= kBlock || m <= 16) ? cnt : kBlock;
+    for (int k0 = 0; k0 < cnt; k0 += step) {
+        const int len = std::min(step, cnt - k0);
+        const bool accumulate = (k0 > 0);
+        const int32_t* __restrict rPtr = rowIds + rBeg + k0;
+        int gk = 0;
+        for (; gk + 2 <= len; gk += 2) {
+            if (gk + 20 < len) {
+                PrefetchReadT0(&x[rPtr[gk + 20]]);
+                PrefetchReadT0(&x[rPtr[gk + 21]]);
+            }
+            float64x2_t vg = vsetq_lane_f64(x[rPtr[gk + 1]], vdupq_n_f64(x[rPtr[gk + 0]]), 1);
+            vst1q_f64(uBuf + gk, vg);
         }
-        double d0 = vaddvq_f64(s0), d1 = vaddvq_f64(s1), d2 = vaddvq_f64(s2), d3 = vaddvq_f64(s3);
-        double d4 = vaddvq_f64(s4), d5 = vaddvq_f64(s5), d6 = vaddvq_f64(s6), d7 = vaddvq_f64(s7);
-        if (k < cnt) {
-            const double uk = uBuf[k];
-            d0 += c0[k] * uk; d1 += c1[k] * uk; d2 += c2[k] * uk; d3 += c3[k] * uk;
-            d4 += c4[k] * uk; d5 += c5[k] * uk; d6 += c6[k] * uk; d7 += c7[k] * uk;
+        if (gk < len) uBuf[gk] = x[rPtr[gk]];
+
+        int col = 0;
+        for (; col + 8 <= m; col += 8) {
+            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg + k0;
+            const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
+            const double* c4 = c3 + lda, *c5 = c4 + lda, *c6 = c5 + lda, *c7 = c6 + lda;
+            float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0), s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
+            float64x2_t s4 = vdupq_n_f64(0.0), s5 = vdupq_n_f64(0.0), s6 = vdupq_n_f64(0.0), s7 = vdupq_n_f64(0.0);
+            int k = 0;
+            for (; k + 4 <= len; k += 4) {
+                float64x2_t vu0 = vld1q_f64(uBuf + k);
+                float64x2_t vu1 = vld1q_f64(uBuf + k + 2);
+                s0 = vfmaq_f64(s0, vld1q_f64(c0 + k), vu0); s1 = vfmaq_f64(s1, vld1q_f64(c1 + k), vu0);
+                s2 = vfmaq_f64(s2, vld1q_f64(c2 + k), vu0); s3 = vfmaq_f64(s3, vld1q_f64(c3 + k), vu0);
+                s4 = vfmaq_f64(s4, vld1q_f64(c4 + k), vu0); s5 = vfmaq_f64(s5, vld1q_f64(c5 + k), vu0);
+                s6 = vfmaq_f64(s6, vld1q_f64(c6 + k), vu0); s7 = vfmaq_f64(s7, vld1q_f64(c7 + k), vu0);
+
+                s0 = vfmaq_f64(s0, vld1q_f64(c0 + k + 2), vu1); s1 = vfmaq_f64(s1, vld1q_f64(c1 + k + 2), vu1);
+                s2 = vfmaq_f64(s2, vld1q_f64(c2 + k + 2), vu1); s3 = vfmaq_f64(s3, vld1q_f64(c3 + k + 2), vu1);
+                s4 = vfmaq_f64(s4, vld1q_f64(c4 + k + 2), vu1); s5 = vfmaq_f64(s5, vld1q_f64(c5 + k + 2), vu1);
+                s6 = vfmaq_f64(s6, vld1q_f64(c6 + k + 2), vu1); s7 = vfmaq_f64(s7, vld1q_f64(c7 + k + 2), vu1);
+            }
+            for (; k + 2 <= len; k += 2) {
+                float64x2_t vu = vld1q_f64(uBuf + k);
+                s0 = vfmaq_f64(s0, vld1q_f64(c0 + k), vu); s1 = vfmaq_f64(s1, vld1q_f64(c1 + k), vu);
+                s2 = vfmaq_f64(s2, vld1q_f64(c2 + k), vu); s3 = vfmaq_f64(s3, vld1q_f64(c3 + k), vu);
+                s4 = vfmaq_f64(s4, vld1q_f64(c4 + k), vu); s5 = vfmaq_f64(s5, vld1q_f64(c5 + k), vu);
+                s6 = vfmaq_f64(s6, vld1q_f64(c6 + k), vu); s7 = vfmaq_f64(s7, vld1q_f64(c7 + k), vu);
+            }
+            float64x2_t p01 = vpaddq_f64(s0, s1), p23 = vpaddq_f64(s2, s3);
+            float64x2_t p45 = vpaddq_f64(s4, s5), p67 = vpaddq_f64(s6, s7);
+            if (k < len) {
+                const double uk = uBuf[k];
+                p01 = vfmaq_n_f64(p01, vsetq_lane_f64(c1[k], vdupq_n_f64(c0[k]), 1), uk);
+                p23 = vfmaq_n_f64(p23, vsetq_lane_f64(c3[k], vdupq_n_f64(c2[k]), 1), uk);
+                p45 = vfmaq_n_f64(p45, vsetq_lane_f64(c5[k], vdupq_n_f64(c4[k]), 1), uk);
+                p67 = vfmaq_n_f64(p67, vsetq_lane_f64(c7[k], vdupq_n_f64(c6[k]), 1), uk);
+            }
+            if (!accumulate) {
+                vst1q_f64(wOut + col + 0, p01); vst1q_f64(wOut + col + 2, p23);
+                vst1q_f64(wOut + col + 4, p45); vst1q_f64(wOut + col + 6, p67);
+            } else {
+                vst1q_f64(wOut + col + 0, vaddq_f64(vld1q_f64(wOut + col + 0), p01));
+                vst1q_f64(wOut + col + 2, vaddq_f64(vld1q_f64(wOut + col + 2), p23));
+                vst1q_f64(wOut + col + 4, vaddq_f64(vld1q_f64(wOut + col + 4), p45));
+                vst1q_f64(wOut + col + 6, vaddq_f64(vld1q_f64(wOut + col + 6), p67));
+            }
         }
-        wOut[col + 0] = d0; wOut[col + 1] = d1; wOut[col + 2] = d2; wOut[col + 3] = d3;
-        wOut[col + 4] = d4; wOut[col + 5] = d5; wOut[col + 6] = d6; wOut[col + 7] = d7;
-    }
-    for (; col < m; ++col) {
-        const double* c0 = panel + (size_t)col * lda + rBeg;
-        float64x2_t s0 = vdupq_n_f64(0.0);
-        int k = 0;
-        for (; k + 2 <= cnt; k += 2) s0 = vfmaq_f64(s0, vld1q_f64(c0 + k), vld1q_f64(uBuf + k));
-        double d0 = vaddvq_f64(s0);
-        if (k < cnt) d0 += c0[k] * uBuf[k];
-        wOut[col] = d0;
+        for (; col < m; ++col) {
+            const double* c0 = panel + (size_t)col * lda + rBeg + k0;
+            float64x2_t s0 = vdupq_n_f64(0.0);
+            int k = 0;
+            for (; k + 2 <= len; k += 2) s0 = vfmaq_f64(s0, vld1q_f64(c0 + k), vld1q_f64(uBuf + k));
+            double d0 = vaddvq_f64(s0);
+            if (k < len) d0 += c0[k] * uBuf[k];
+            if (!accumulate) wOut[col] = d0;
+            else wOut[col] += d0;
+        }
     }
 }
 
@@ -3021,6 +3573,7 @@ inline int GetSveDoubleLanes() noexcept {
 
 inline void UnitLowerTrsv1(int m, const double* __restrict panel, int lda, double* __restrict w) noexcept {
     const int vl = (int)svcntd();
+    const int vl2 = 2 * vl;
     const svbool_t ptrue = svptrue_b64();
     int col = 0;
     for (; col + 4 <= m; col += 4) {
@@ -3039,13 +3592,28 @@ inline void UnitLowerTrsv1(int m, const double* __restrict panel, int lda, doubl
         svfloat64_t vw2 = svdup_n_f64(w2), vw3 = svdup_n_f64(w3);
 
         int row = col + 4;
-        for (; row + vl <= m; row += vl) {
+        for (; row + vl2 <= m; row += vl2) {
+            svfloat64_t va = svld1_f64(ptrue, w + row);
+            svfloat64_t vb = svld1_f64(ptrue, w + row + vl);
+            va = svmls_f64_x(ptrue, va, svld1_f64(ptrue, c0 + row), vw0);
+            vb = svmls_f64_x(ptrue, vb, svld1_f64(ptrue, c0 + row + vl), vw0);
+            va = svmls_f64_x(ptrue, va, svld1_f64(ptrue, c1 + row), vw1);
+            vb = svmls_f64_x(ptrue, vb, svld1_f64(ptrue, c1 + row + vl), vw1);
+            va = svmls_f64_x(ptrue, va, svld1_f64(ptrue, c2 + row), vw2);
+            vb = svmls_f64_x(ptrue, vb, svld1_f64(ptrue, c2 + row + vl), vw2);
+            va = svmls_f64_x(ptrue, va, svld1_f64(ptrue, c3 + row), vw3);
+            vb = svmls_f64_x(ptrue, vb, svld1_f64(ptrue, c3 + row + vl), vw3);
+            svst1_f64(ptrue, w + row, va);
+            svst1_f64(ptrue, w + row + vl, vb);
+        }
+        if (row + vl <= m) {
             svfloat64_t vw = svld1_f64(ptrue, w + row);
             vw = svmls_f64_x(ptrue, vw, svld1_f64(ptrue, c0 + row), vw0);
             vw = svmls_f64_x(ptrue, vw, svld1_f64(ptrue, c1 + row), vw1);
             vw = svmls_f64_x(ptrue, vw, svld1_f64(ptrue, c2 + row), vw2);
             vw = svmls_f64_x(ptrue, vw, svld1_f64(ptrue, c3 + row), vw3);
             svst1_f64(ptrue, w + row, vw);
+            row += vl;
         }
         if (row < m) {
             svbool_t pg = svwhilelt_b64(row, m);
@@ -3075,6 +3643,7 @@ inline void UnitLowerTrsv1(int m, const double* __restrict panel, int lda, doubl
 
 inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda, double* __restrict x) noexcept {
     const int vl = (int)svcntd();
+    const int vl2 = 2 * vl;
     const svbool_t ptrue = svptrue_b64();
     int col = m - 1;
     for (; col >= 3; col -= 4) {
@@ -3087,12 +3656,25 @@ inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda, 
         svfloat64_t s0 = svdup_n_f64(0.0), s1 = svdup_n_f64(0.0);
         svfloat64_t s2 = svdup_n_f64(0.0), s3 = svdup_n_f64(0.0);
         int row = c3i + 1;
-        for (; row + vl <= m; row += vl) {
+        for (; row + vl2 <= m; row += vl2) {
+            svfloat64_t vx0 = svld1_f64(ptrue, x + row);
+            svfloat64_t vx1 = svld1_f64(ptrue, x + row + vl);
+            s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + row), vx0);
+            s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + row), vx0);
+            s2 = svmla_f64_x(ptrue, s2, svld1_f64(ptrue, c2 + row), vx0);
+            s3 = svmla_f64_x(ptrue, s3, svld1_f64(ptrue, c3 + row), vx0);
+            s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + row + vl), vx1);
+            s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + row + vl), vx1);
+            s2 = svmla_f64_x(ptrue, s2, svld1_f64(ptrue, c2 + row + vl), vx1);
+            s3 = svmla_f64_x(ptrue, s3, svld1_f64(ptrue, c3 + row + vl), vx1);
+        }
+        if (row + vl <= m) {
             svfloat64_t vx = svld1_f64(ptrue, x + row);
             s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + row), vx);
             s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + row), vx);
             s2 = svmla_f64_x(ptrue, s2, svld1_f64(ptrue, c2 + row), vx);
             s3 = svmla_f64_x(ptrue, s3, svld1_f64(ptrue, c3 + row), vx);
+            row += vl;
         }
         if (row < m) {
             svbool_t pg = svwhilelt_b64(row, m);
@@ -3124,6 +3706,175 @@ inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda, 
     }
 }
 
+// Column-outer L1-tiled ARM64 SVE GEMV (8 KB tile, col += 8, k += 2*vl = 64B full cache line on 256b SVE):
+// 32x fewer TLB misses than 8*vl=32-row kernel on large-lda dense panels (CurlCurl/nlpkkt/Cube_Coup/Long_Coup)!
+// Uses 10/32 Z regs (zero spills), 1 L1 load + 1 L1 store per 8 FMAs, and unrolled 2*vl for -O2 GCC 10.3.1.
+inline bool L21GemvTileColOuter1(int m, int lda, int r0, int len,
+                                 const double* __restrict panel, const double* __restrict curX,
+                                 double* __restrict acc) noexcept {
+    const int vl = (int)svcntd();
+    const int vl2 = 2 * vl;
+    const svbool_t ptrue = svptrue_b64();
+    bool inited = false;
+    int col = 0;
+    for (; col + 8 <= m; col += 8) {
+        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
+        const double x4 = curX[col + 4], x5 = curX[col + 5], x6 = curX[col + 6], x7 = curX[col + 7];
+        if (x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0 &&
+            x4 == 0.0 && x5 == 0.0 && x6 == 0.0 && x7 == 0.0) continue;
+        svfloat64_t vx0 = svdup_n_f64(x0), vx1 = svdup_n_f64(x1);
+        svfloat64_t vx2 = svdup_n_f64(x2), vx3 = svdup_n_f64(x3);
+        svfloat64_t vx4 = svdup_n_f64(x4), vx5 = svdup_n_f64(x5);
+        svfloat64_t vx6 = svdup_n_f64(x6), vx7 = svdup_n_f64(x7);
+        const double* p0 = panel + (size_t)col * lda + r0;
+        const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
+        const double* p4 = p3 + lda, *p5 = p4 + lda, *p6 = p5 + lda, *p7 = p6 + lda;
+        int k = 0;
+        if (!inited) {
+            for (; k + vl2 <= len; k += vl2) {
+                svfloat64_t a0 = svmul_f64_x(ptrue, svld1_f64(ptrue, p0 + k), vx0);
+                svfloat64_t a1 = svmul_f64_x(ptrue, svld1_f64(ptrue, p0 + k + vl), vx0);
+                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p1 + k), vx1);
+                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p1 + k + vl), vx1);
+                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p2 + k), vx2);
+                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p2 + k + vl), vx2);
+                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p3 + k), vx3);
+                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p3 + k + vl), vx3);
+                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p4 + k), vx4);
+                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p4 + k + vl), vx4);
+                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p5 + k), vx5);
+                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p5 + k + vl), vx5);
+                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p6 + k), vx6);
+                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p6 + k + vl), vx6);
+                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p7 + k), vx7);
+                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p7 + k + vl), vx7);
+                svst1_f64(ptrue, acc + k, a0);
+                svst1_f64(ptrue, acc + k + vl, a1);
+            }
+            for (; k < len; k += vl) {
+                svbool_t pg = svwhilelt_b64(k, len);
+                svfloat64_t a0 = svmul_f64_x(pg, svld1_f64(pg, p0 + k), vx0);
+                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p1 + k), vx1);
+                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p2 + k), vx2);
+                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p3 + k), vx3);
+                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p4 + k), vx4);
+                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p5 + k), vx5);
+                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p6 + k), vx6);
+                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p7 + k), vx7);
+                svst1_f64(pg, acc + k, a0);
+            }
+            inited = true;
+        } else {
+            for (; k + vl2 <= len; k += vl2) {
+                svfloat64_t a0 = svld1_f64(ptrue, acc + k);
+                svfloat64_t a1 = svld1_f64(ptrue, acc + k + vl);
+                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p0 + k), vx0);
+                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p0 + k + vl), vx0);
+                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p1 + k), vx1);
+                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p1 + k + vl), vx1);
+                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p2 + k), vx2);
+                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p2 + k + vl), vx2);
+                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p3 + k), vx3);
+                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p3 + k + vl), vx3);
+                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p4 + k), vx4);
+                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p4 + k + vl), vx4);
+                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p5 + k), vx5);
+                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p5 + k + vl), vx5);
+                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p6 + k), vx6);
+                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p6 + k + vl), vx6);
+                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p7 + k), vx7);
+                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p7 + k + vl), vx7);
+                svst1_f64(ptrue, acc + k, a0);
+                svst1_f64(ptrue, acc + k + vl, a1);
+            }
+            for (; k < len; k += vl) {
+                svbool_t pg = svwhilelt_b64(k, len);
+                svfloat64_t a0 = svld1_f64(pg, acc + k);
+                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p0 + k), vx0);
+                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p1 + k), vx1);
+                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p2 + k), vx2);
+                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p3 + k), vx3);
+                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p4 + k), vx4);
+                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p5 + k), vx5);
+                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p6 + k), vx6);
+                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p7 + k), vx7);
+                svst1_f64(pg, acc + k, a0);
+            }
+        }
+    }
+    if (col + 4 <= m) {
+        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
+        if (x0 != 0.0 || x1 != 0.0 || x2 != 0.0 || x3 != 0.0) {
+            svfloat64_t vx0 = svdup_n_f64(x0), vx1 = svdup_n_f64(x1);
+            svfloat64_t vx2 = svdup_n_f64(x2), vx3 = svdup_n_f64(x3);
+            const double* p0 = panel + (size_t)col * lda + r0;
+            const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
+            int k = 0;
+            if (!inited) {
+                for (; k + vl <= len; k += vl) {
+                    svfloat64_t a0 = svmul_f64_x(ptrue, svld1_f64(ptrue, p0 + k), vx0);
+                    a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p1 + k), vx1);
+                    a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p2 + k), vx2);
+                    a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p3 + k), vx3);
+                    svst1_f64(ptrue, acc + k, a0);
+                }
+                if (k < len) {
+                    svbool_t pg = svwhilelt_b64(k, len);
+                    svfloat64_t a0 = svmul_f64_x(pg, svld1_f64(pg, p0 + k), vx0);
+                    a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p1 + k), vx1);
+                    a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p2 + k), vx2);
+                    a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p3 + k), vx3);
+                    svst1_f64(pg, acc + k, a0);
+                }
+                inited = true;
+            } else {
+                for (; k + vl <= len; k += vl) {
+                    svfloat64_t a0 = svld1_f64(ptrue, acc + k);
+                    a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p0 + k), vx0);
+                    a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p1 + k), vx1);
+                    a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p2 + k), vx2);
+                    a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p3 + k), vx3);
+                    svst1_f64(ptrue, acc + k, a0);
+                }
+                if (k < len) {
+                    svbool_t pg = svwhilelt_b64(k, len);
+                    svfloat64_t a0 = svld1_f64(pg, acc + k);
+                    a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p0 + k), vx0);
+                    a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p1 + k), vx1);
+                    a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p2 + k), vx2);
+                    a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p3 + k), vx3);
+                    svst1_f64(pg, acc + k, a0);
+                }
+            }
+        }
+        col += 4;
+    }
+    for (; col < m; ++col) {
+        const double x0 = curX[col];
+        if (x0 == 0.0) continue;
+        svfloat64_t vx0 = svdup_n_f64(x0);
+        const double* p0 = panel + (size_t)col * lda + r0;
+        int k = 0;
+        if (!inited) {
+            for (; k + vl <= len; k += vl) svst1_f64(ptrue, acc + k, svmul_f64_x(ptrue, svld1_f64(ptrue, p0 + k), vx0));
+            if (k < len) {
+                svbool_t pg = svwhilelt_b64(k, len);
+                svst1_f64(pg, acc + k, svmul_f64_x(pg, svld1_f64(pg, p0 + k), vx0));
+            }
+            inited = true;
+        } else {
+            for (; k + vl <= len; k += vl) {
+                svst1_f64(ptrue, acc + k, svmla_f64_x(ptrue, svld1_f64(ptrue, acc + k), svld1_f64(ptrue, p0 + k), vx0));
+            }
+            if (k < len) {
+                svbool_t pg = svwhilelt_b64(k, len);
+                svst1_f64(pg, acc + k, svmla_f64_x(pg, svld1_f64(pg, acc + k), svld1_f64(pg, p0 + k), vx0));
+            }
+        }
+    }
+    return inited;
+}
+
 template <int Mode>
 void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
                      const double* __restrict panel, const double* __restrict curX,
@@ -3132,6 +3883,16 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
                      double* __restrict topBuf, int& topDirtyLo, int& topDirtyHi) noexcept {
     if (rBeg >= rEnd) return;
     if (HandleSmallML21Scatter1<Mode>(m, lda, rBeg, rEnd, panel, curX, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi)) {
+        return;
+    }
+    if (m >= 16 && (rEnd - rBeg) >= 128) {
+        alignas(64) double acc[1024];
+        for (int r0 = rBeg; r0 < rEnd; r0 += 1024) {
+            const int len = std::min(1024, rEnd - r0);
+            if (L21GemvTileColOuter1(m, lda, r0, len, panel, curX, acc)) {
+                ScatterTmpChunk1<Mode>(r0, len, acc, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
+            }
+        }
         return;
     }
     const int vl = (int)svcntd();
@@ -3273,6 +4034,15 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
                           const double* __restrict curX, double* __restrict outBuf) noexcept {
     const int cnt = lda - m;
     if (cnt <= 0) return;
+    if (m >= 16 && cnt >= 128) {
+        for (int r0 = m; r0 < lda; r0 += 1024) {
+            const int len = std::min(1024, lda - r0);
+            if (!L21GemvTileColOuter1(m, lda, r0, len, panel, curX, outBuf + (r0 - m))) {
+                std::fill_n(outBuf + (r0 - m), (size_t)len, 0.0);
+            }
+        }
+        return;
+    }
     const int vl = (int)svcntd();
     const int step4 = 4 * vl;
     const svbool_t ptrue = svptrue_b64();
@@ -3332,36 +4102,67 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
 inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
                                 const double* __restrict panel, const int32_t* __restrict rowIds,
                                 const double* __restrict x, double* __restrict uBuf, double* __restrict wOut) noexcept {
-    const int cnt = rEnd - rBeg;
-    if (cnt <= 0) {
-        std::fill_n(wOut, m, 0.0);
-        return;
-    }
-    if (m == 1) {
-        const double* c0 = panel + rBeg;
-        double s0 = 0.0;
-        for (int k = 0; k < cnt; ++k) s0 += c0[k] * x[rowIds[rBeg + k]];
-        wOut[0] = s0;
-        return;
-    }
-    for (int k = 0; k < cnt; ++k) {
-        if (k + 20 < cnt) PrefetchReadT0(&x[rowIds[rBeg + k + 20]]);
-        uBuf[k] = x[rowIds[rBeg + k]];
-    }
     const int vl = (int)svcntd();
+    if (HandleSmallL21TransGather1(m, lda, rBeg, rEnd, vl, panel, rowIds, x, wOut)) {
+        return;
+    }
+    const int cnt = rEnd - rBeg;
+    const int vl2 = 2 * vl;
     const svbool_t ptrue = svptrue_b64();
-    auto runSlice = [&](int k0, int kEnd, bool accumulate) noexcept {
+    constexpr int kBlock = 4096;
+    const int step = (cnt <= kBlock || m <= 16) ? cnt : kBlock;
+    for (int k0 = 0; k0 < cnt; k0 += step) {
+        const int len = std::min(step, cnt - k0);
+        const bool accumulate = (k0 > 0);
+        const int32_t* __restrict rPtr = rowIds + rBeg + k0;
+        int gk = 0;
+        for (; gk + 4 <= len; gk += 4) {
+            if (gk + 24 < len) {
+                PrefetchReadT0(&x[rPtr[gk + 24]]);
+                PrefetchReadT0(&x[rPtr[gk + 25]]);
+                PrefetchReadT0(&x[rPtr[gk + 26]]);
+                PrefetchReadT0(&x[rPtr[gk + 27]]);
+            }
+            float64x2_t v0 = vsetq_lane_f64(x[rPtr[gk + 1]], vdupq_n_f64(x[rPtr[gk + 0]]), 1);
+            float64x2_t v1 = vsetq_lane_f64(x[rPtr[gk + 3]], vdupq_n_f64(x[rPtr[gk + 2]]), 1);
+            vst1q_f64(uBuf + gk + 0, v0);
+            vst1q_f64(uBuf + gk + 2, v1);
+        }
+        for (; gk < len; ++gk) uBuf[gk] = x[rPtr[gk]];
+
         int col = 0;
         for (; col + 8 <= m; col += 8) {
-            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg;
+            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg + k0;
             const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
             const double* c4 = c3 + lda, *c5 = c4 + lda, *c6 = c5 + lda, *c7 = c6 + lda;
             svfloat64_t s0 = svdup_n_f64(0.0), s1 = svdup_n_f64(0.0);
             svfloat64_t s2 = svdup_n_f64(0.0), s3 = svdup_n_f64(0.0);
             svfloat64_t s4 = svdup_n_f64(0.0), s5 = svdup_n_f64(0.0);
             svfloat64_t s6 = svdup_n_f64(0.0), s7 = svdup_n_f64(0.0);
-            int k = k0;
-            for (; k + vl <= kEnd; k += vl) {
+            int k = 0;
+            // 2*vl unroll = 1 full 64-byte cache line per iteration on 256-bit SVE (halves -O2 loop overhead)
+            for (; k + vl2 <= len; k += vl2) {
+                svfloat64_t vu0 = svld1_f64(ptrue, uBuf + k);
+                svfloat64_t vu1 = svld1_f64(ptrue, uBuf + k + vl);
+                s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + k), vu0);
+                s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + k), vu0);
+                s2 = svmla_f64_x(ptrue, s2, svld1_f64(ptrue, c2 + k), vu0);
+                s3 = svmla_f64_x(ptrue, s3, svld1_f64(ptrue, c3 + k), vu0);
+                s4 = svmla_f64_x(ptrue, s4, svld1_f64(ptrue, c4 + k), vu0);
+                s5 = svmla_f64_x(ptrue, s5, svld1_f64(ptrue, c5 + k), vu0);
+                s6 = svmla_f64_x(ptrue, s6, svld1_f64(ptrue, c6 + k), vu0);
+                s7 = svmla_f64_x(ptrue, s7, svld1_f64(ptrue, c7 + k), vu0);
+
+                s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + k + vl), vu1);
+                s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + k + vl), vu1);
+                s2 = svmla_f64_x(ptrue, s2, svld1_f64(ptrue, c2 + k + vl), vu1);
+                s3 = svmla_f64_x(ptrue, s3, svld1_f64(ptrue, c3 + k + vl), vu1);
+                s4 = svmla_f64_x(ptrue, s4, svld1_f64(ptrue, c4 + k + vl), vu1);
+                s5 = svmla_f64_x(ptrue, s5, svld1_f64(ptrue, c5 + k + vl), vu1);
+                s6 = svmla_f64_x(ptrue, s6, svld1_f64(ptrue, c6 + k + vl), vu1);
+                s7 = svmla_f64_x(ptrue, s7, svld1_f64(ptrue, c7 + k + vl), vu1);
+            }
+            if (k + vl <= len) {
                 svfloat64_t vu = svld1_f64(ptrue, uBuf + k);
                 s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + k), vu);
                 s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + k), vu);
@@ -3371,9 +4172,10 @@ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
                 s5 = svmla_f64_x(ptrue, s5, svld1_f64(ptrue, c5 + k), vu);
                 s6 = svmla_f64_x(ptrue, s6, svld1_f64(ptrue, c6 + k), vu);
                 s7 = svmla_f64_x(ptrue, s7, svld1_f64(ptrue, c7 + k), vu);
+                k += vl;
             }
-            if (k < kEnd) {
-                svbool_t pg = svwhilelt_b64(k, kEnd);
+            if (k < len) {
+                svbool_t pg = svwhilelt_b64(k, len);
                 svfloat64_t vu = svld1_f64(pg, uBuf + k);
                 s0 = svmla_f64_m(pg, s0, svld1_f64(pg, c0 + k), vu);
                 s1 = svmla_f64_m(pg, s1, svld1_f64(pg, c1 + k), vu);
@@ -3397,20 +4199,33 @@ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
             }
         }
         for (; col + 4 <= m; col += 4) {
-            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg;
+            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg + k0;
             const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
             svfloat64_t s0 = svdup_n_f64(0.0), s1 = svdup_n_f64(0.0);
             svfloat64_t s2 = svdup_n_f64(0.0), s3 = svdup_n_f64(0.0);
-            int k = k0;
-            for (; k + vl <= kEnd; k += vl) {
+            int k = 0;
+            for (; k + vl2 <= len; k += vl2) {
+                svfloat64_t vu0 = svld1_f64(ptrue, uBuf + k);
+                svfloat64_t vu1 = svld1_f64(ptrue, uBuf + k + vl);
+                s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + k), vu0);
+                s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + k), vu0);
+                s2 = svmla_f64_x(ptrue, s2, svld1_f64(ptrue, c2 + k), vu0);
+                s3 = svmla_f64_x(ptrue, s3, svld1_f64(ptrue, c3 + k), vu0);
+                s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + k + vl), vu1);
+                s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + k + vl), vu1);
+                s2 = svmla_f64_x(ptrue, s2, svld1_f64(ptrue, c2 + k + vl), vu1);
+                s3 = svmla_f64_x(ptrue, s3, svld1_f64(ptrue, c3 + k + vl), vu1);
+            }
+            if (k + vl <= len) {
                 svfloat64_t vu = svld1_f64(ptrue, uBuf + k);
                 s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + k), vu);
                 s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + k), vu);
                 s2 = svmla_f64_x(ptrue, s2, svld1_f64(ptrue, c2 + k), vu);
                 s3 = svmla_f64_x(ptrue, s3, svld1_f64(ptrue, c3 + k), vu);
+                k += vl;
             }
-            if (k < kEnd) {
-                svbool_t pg = svwhilelt_b64(k, kEnd);
+            if (k < len) {
+                svbool_t pg = svwhilelt_b64(k, len);
                 svfloat64_t vu = svld1_f64(pg, uBuf + k);
                 s0 = svmla_f64_m(pg, s0, svld1_f64(pg, c0 + k), vu);
                 s1 = svmla_f64_m(pg, s1, svld1_f64(pg, c1 + k), vu);
@@ -3426,25 +4241,18 @@ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
             }
         }
         for (; col < m; ++col) {
-            const double* c0 = panel + (size_t)col * lda + rBeg;
+            const double* c0 = panel + (size_t)col * lda + rBeg + k0;
             svfloat64_t s0 = svdup_n_f64(0.0);
-            int k = k0;
-            for (; k + vl <= kEnd; k += vl) {
+            int k = 0;
+            for (; k + vl <= len; k += vl) {
                 s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + k), svld1_f64(ptrue, uBuf + k));
             }
-            if (k < kEnd) {
-                svbool_t pg = svwhilelt_b64(k, kEnd);
+            if (k < len) {
+                svbool_t pg = svwhilelt_b64(k, len);
                 s0 = svmla_f64_m(pg, s0, svld1_f64(pg, c0 + k), svld1_f64(pg, uBuf + k));
             }
             if (!accumulate) wOut[col] = svaddv_f64(ptrue, s0);
             else wOut[col] += svaddv_f64(ptrue, s0);
-        }
-    };
-    if (cnt <= 4096 || m <= 16) {
-        runSlice(0, cnt, false);
-    } else {
-        for (int k0 = 0; k0 < cnt; k0 += 4096) {
-            runSlice(k0, std::min(k0 + 4096, cnt), k0 > 0);
         }
     }
 }
