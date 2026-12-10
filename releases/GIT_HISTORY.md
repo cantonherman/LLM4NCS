@@ -1,10 +1,10 @@
 # Offline Git History Snapshot
 
-> Auto-generated at 2026-12-09 05:27:52 UTC from branch `main` (`a300493`) so offline ZIP recipients can inspect full project history without `.git/`.
+> Auto-generated at 2026-12-10 05:38:09 UTC from branch `main` (`7f3b130`) so offline ZIP recipients can inspect full project history without `.git/`.
 
 ## Version Tags
 ```text
-v5.1 | 4c6e44b | 2026-12-09 | v5.1: zero-memset compliance, multi-NUMA unconstrained Auto affinity, 128-row pure-register AVX-512, unpredicated SVE, parallel permScale & balanced bigNodes
+v5.1 | 9566b87 | 2026-12-09 | v5.1: zero-memset compliance, multi-NUMA unconstrained Auto affinity, 128-row pure-register AVX-512, unpredicated SVE, parallel permScale & balanced bigNodes
 v5.0 | becb565 | 2026-12-08 | v5.0: C++17 zero-warning contract, NUMA-local Auto affinity, SVE & dense-panel tiling, SymbolicPlan reuse, balanced bigNodes
 v4.0 | 008eab8 | 2026-12-07 | v4.0: Cross-architecture (x86_64 AVX512/AVX2 + ARM64 SVE/NEON + Scalar) adaptive solver & dual-channel iterative refinement
 v3.1-baseline | 5ea95d7 | 2026-12-05 | v3.1: external LDL backsolve module with deterministic parallel mode
@@ -12,14 +12,42 @@ v3.1-baseline | 5ea95d7 | 2026-12-05 | v3.1: external LDL backsolve module with 
 
 ## Full Commit Graph & File Stats
 ```text
-* a300493 2026-12-09 lx (HEAD -> main, tag: v5.1) — docs(v5.1): fix UTF-8 Chinese encoding in CHANGELOG/EXPERIMENT_LOG, update README and add releases/v5.1/REPORT.md| 
+*   7f3b130 2026-12-10 lx (HEAD -> main) — Merge feat/v5.2-dense-numa-stability: release v5.2
+|\  
+| * 73c1c9d 2026-12-10 lx (feat/v5.2-dense-numa-stability) — docs(v5.2): archive worker02 A/B logs, update CHANGELOG/EXPERIMENT_LOG/README and add releases/v5.2/REPORT.md| | 
+| |  CHANGELOG.md                           | 37 ++++++++++++
+| |  README.md                              | 31 +++++-----
+| |  docs/EXPERIMENT_LOG.md                 | 61 +++++++++++++++++++
+| |  logs/v5.2/ab17_16t_r1_worker02.csv     | 20 +++++++
+| |  logs/v5.2/ab7_multiconfig_worker02.csv | 64 ++++++++++++++++++++
+| |  logs/v5.2/ga19_reverify_worker02.csv   | 10 ++++
+| |  releases/v5.2/REPORT.md                | 96 ++++++++++++++++++++++++++++++
+| |  7 files changed, 305 insertions(+), 14 deletions(-)
+
+| * 2168906 2026-12-10 lx — feat(v5.2): L1-tiled col-outer L21, STLF-free L21^T, ARM64 isb/4-NUMA stability & weighted bigNodes
+|/  |   
+|    src/platform_arch.hpp |  286 +++++++--
+|    src/simd_kernels.hpp  | 1562 ++++++++++++++++++++++++++++++++++-----------
+|    src/solve_plan.hpp    |  237 ++++---
+|    3 files changed, 1590 insertions(+), 495 deletions(-)
+
+* 0c2291e 2026-12-09 lx (tag: v5.1, origin/main) — chore(releases): generate v5.1 offline delivery bundle (VERSION, SHA256SUMS, RELEASE_MANIFEST.md, diff_from_v5.0.patch, GIT_HISTORY.md)| 
+|  SHA256SUMS                         |    3 +
+|  VERSION                            |    2 +-
+|  releases/GIT_HISTORY.md            |   44 +-
+|  releases/v5.1/RELEASE_MANIFEST.md  |  118 +++
+|  releases/v5.1/SHA256SUMS           |    6 +
+|  releases/v5.1/diff_from_v5.0.patch | 1661 ++++++++++++++++++++++++++++++++++
+|  6 files changed, 1831 insertions(+), 3 deletions(-)
+
+* a300493 2026-12-09 lx — docs(v5.1): fix UTF-8 Chinese encoding in CHANGELOG/EXPERIMENT_LOG, update README and add releases/v5.1/REPORT.md| 
 |  CHANGELOG.md            | 34 +++++++++++++++++++++++------
 |  README.md               | 55 ++++++++++++++++++++++++++---------------------
 |  docs/EXPERIMENT_LOG.md  | 17 ++++++++++++---
 |  releases/v5.1/REPORT.md | 51 +++++++++++++++++++++++++++++++++++++++++++
 |  4 files changed, 122 insertions(+), 35 deletions(-)
 
-*   cf3b431 2026-12-09 lx (origin/main) — Merge fix/v5.1-x86-numa-regression: release v5.1
+*   cf3b431 2026-12-09 lx — Merge fix/v5.1-x86-numa-regression: release v5.1
 |\  
 | * 77530a5 2026-12-09 lx (origin/fix/v5.1-x86-numa-regression, fix/v5.1-x86-numa-regression) — fix(v5.1): eliminate multi-NUMA & single-RHS regressions, zero-memset compliance, 128-row AVX-512, unpredicated SVE, parallel permScale
 |/  |   

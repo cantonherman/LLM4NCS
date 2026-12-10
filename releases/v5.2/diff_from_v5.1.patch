@@ -1,0 +1,2681 @@
+diff --git a/src/platform_arch.hpp b/src/platform_arch.hpp
+index ea95cf9..16cf04d 100644
+--- a/src/platform_arch.hpp
++++ b/src/platform_arch.hpp
+@@ -10,9 +10,11 @@
+ #endif
+ 
+ #if defined(__linux__)
++#include <dirent.h>
+ #include <pthread.h>
+ #include <sched.h>
+-#include <dirent.h>
++#include <sys/syscall.h>
++#include <unistd.h>
+ #endif
+ 
+ #include <algorithm>
+@@ -34,13 +36,26 @@
+ namespace ncs_ext {
+ 
+ // ============================================================================
+-// Architecture-Portable Spin-Pause & Software Prefetch
++// Architecture-Portable Spin-Pause, Calibrated Spin Budgets & Software Prefetch
+ // ============================================================================
++// On x86_64 (Ice Lake / Zen 4), PAUSE takes ~40-140 cycles (~20-50 ns).
++// On ARM64 non-SMT server cores (Kunpeng / Neoverse), YIELD executes as a 1-cycle
++// NOP, which previously caused 4096 spins to expire in ~3 us and trigger Linux CFS
++// sched_yield() storms + cross-NUMA migrations. ISB (~20-40 cycles) suppresses
++// coherency bus polling and, paired with calibrated spin counts, matches x86 timing.
++#if defined(__aarch64__) || defined(_M_ARM64)
++constexpr int kBarrierSpinLimit = 16384;
++constexpr int kPoolIdleSpinLimit = 131072;
++#else
++constexpr int kBarrierSpinLimit = 4096;
++constexpr int kPoolIdleSpinLimit = 32000;
++#endif
++
+ inline void CpuSpinPause() noexcept {
+ #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+     _mm_pause();
+ #elif defined(__aarch64__) || defined(_M_ARM64)
+-    asm volatile("yield" ::: "memory");
++    asm volatile("isb" ::: "memory");
+ #else
+     std::atomic_signal_fence(std::memory_order_seq_cst);
+ #endif
+@@ -54,6 +69,14 @@ inline void PrefetchReadT0(const void* ptr) noexcept {
+ #endif
+ }
+ 
++inline void PrefetchWriteT0(void* ptr) noexcept {
++#if defined(__GNUC__) || defined(__clang__)
++    __builtin_prefetch(ptr, 1, 3);
++#else
++    (void)ptr;
++#endif
++}
++
+ inline const char* GetEnvWithFallback(const char* primary, const char* legacy) noexcept {
+     const char* v = std::getenv(primary);
+     if (v && *v) return v;
+@@ -184,10 +207,11 @@ inline void AtomicAddDouble(double* ptr, double val) noexcept {
+ // Cross-Architecture CPU / Cache / NUMA Topology & Adaptive Affinity Policy
+ // ============================================================================
+ enum class AffinityPolicy {
+-    Auto  = 0, // Default: unconstrained on ALL multi-NUMA & full-chip UMA; L3-spread only on 1-NUMA multi-CCD partial-chip
++    Auto  = 0, // Default: unconstrained on uniform 2-NUMA & full-chip UMA; socket/page-aware contiguous on hierarchical 4+ NUMA; L3-spread on 1-NUMA multi-CCD partial-chip
+     Off   = 1, // Never call pthread_setaffinity_np
+-    On    = 2, // Always spread round-robin across discovered L3/NUMA domains
+-    Local = 3  // Keep workers inside the caller's NUMA node
++    On    = 2, // Contiguous block spread across discovered L3/NUMA domains
++    Local = 3, // Keep workers inside the caller's NUMA node
++    Numa  = 4  // Force page-distribution-weighted contiguous NUMA placement
+ };
+ 
+ inline AffinityPolicy GetAffinityPolicy() noexcept {
+@@ -202,8 +226,11 @@ inline AffinityPolicy GetAffinityPolicy() noexcept {
+     if (env[0] == 'l' || env[0] == 'L') {
+         return AffinityPolicy::Local;
+     }
++    if (env[0] == 'n' || env[0] == 'N' || env[0] == 'p' || env[0] == 'P') {
++        return AffinityPolicy::Numa;
++    }
+     if (env[0] == '1' || ((env[0] == 'o' || env[0] == 'O') && (env[1] == 'n' || env[1] == 'N')) ||
+-        env[0] == 's' || env[0] == 'S' || env[0] == 'c' || env[0] == 'C' || env[0] == 'n' || env[0] == 'N') {
++        env[0] == 's' || env[0] == 'S' || env[0] == 'c' || env[0] == 'C') {
+         return AffinityPolicy::On;
+     }
+     return AffinityPolicy::Auto;
+@@ -221,6 +248,8 @@ struct CpuTopology {
+     std::vector<int> domainNumaIdx;
+     std::vector<int> numaIds;
+     std::vector<int> numaPhysCount;
++    std::vector<int> numaDist; // [ni * numNumaNodes + nj], default 10 (self) / 20 (other)
++    int maxNumaDist = 10;
+     std::vector<int> cpuToNumaIdx;
+     int totalAllowed = 1;
+     int totalPhysCores = 1;
+@@ -403,6 +432,26 @@ struct CpuTopology {
+             }
+             if (topo.numaPhysCount[ni] == 0) topo.numaPhysCount[ni] = 1;
+         }
++
++        // Parse NUMA distance matrix from /sys/devices/system/node/node<id>/distance
++        topo.numaDist.assign((size_t)topo.numNumaNodes * (size_t)topo.numNumaNodes, 20);
++        for (int ni = 0; ni < topo.numNumaNodes; ++ni) {
++            topo.numaDist[(size_t)ni * (size_t)topo.numNumaNodes + (size_t)ni] = 10;
++            std::string dPath = "/sys/devices/system/node/node" + std::to_string(topo.numaIds[ni]) + "/distance";
++            FILE* fp = std::fopen(dPath.c_str(), "r");
++            if (!fp) continue;
++            std::vector<int> rowDists;
++            int dv = 0;
++            while (std::fscanf(fp, "%d", &dv) == 1) rowDists.push_back(dv);
++            std::fclose(fp);
++            for (int nj = 0; nj < topo.numNumaNodes; ++nj) {
++                int rawId = topo.numaIds[nj];
++                if (rawId >= 0 && rawId < (int)rowDists.size() && rowDists[rawId] > 0) {
++                    topo.numaDist[(size_t)ni * (size_t)topo.numNumaNodes + (size_t)nj] = rowDists[rawId];
++                    if (rowDists[rawId] > topo.maxNumaDist) topo.maxNumaDist = rowDists[rawId];
++                }
++            }
++        }
+ #else
+         int hc = (int)std::thread::hardware_concurrency();
+         topo.totalAllowed = std::max(1, hc);
+@@ -412,43 +461,173 @@ struct CpuTopology {
+         topo.domainNumaIdx.push_back(0);
+         topo.numaIds.push_back(0);
+         topo.numaPhysCount.push_back(topo.totalPhysCores);
++        topo.numaDist.assign(1, 10);
++        topo.maxNumaDist = 10;
+ #endif
+         return topo;
+     }
+ 
++    int numaDistance(int ni, int nj) const noexcept {
++        if (ni < 0 || ni >= numNumaNodes || nj < 0 || nj >= numNumaNodes) return 20;
++        const size_t idx = (size_t)ni * (size_t)numNumaNodes + (size_t)nj;
++        if (idx < numaDist.size()) return numaDist[idx];
++        return (ni == nj) ? 10 : 20;
++    }
++
++    // Order NUMA nodes by proximity to anchor node (keeps intra-socket NUMA pairs adjacent)
++    std::vector<int> orderedNumaIndices(int anchorNi) const {
++        std::vector<int> order(numNumaNodes);
++        for (int i = 0; i < numNumaNodes; ++i) order[i] = i;
++        std::sort(order.begin(), order.end(), [&](int a, int b) {
++            int da = numaDistance(anchorNi, a);
++            int db = numaDistance(anchorNi, b);
++            if (da != db) return da < db;
++            return a < b;
++        });
++        return order;
++    }
++
++    // Contiguous block assignment across domains (keeps adjacent tid, tid+1 in same NUMA/L3 domain)
++    static std::vector<int> assignContiguousWeighted(int T, const std::vector<int>& domList,
++                                                     const std::vector<double>& weights,
++                                                     const std::vector<int>& caps) {
++        const int K = (int)domList.size();
++        if (T <= 0 || K <= 0) return std::vector<int>(std::max(0, T), -1);
++        std::vector<int> counts(K, 0);
++        double wSum = 0.0;
++        for (int i = 0; i < K; ++i) wSum += std::max(0.0, weights[i]);
++        if (wSum <= 0.0) {
++            for (int i = 0; i < K; ++i) wSum += (double)std::max(1, caps[i]);
++        }
++        // Always give slot 0 to domList[0] (anchor / caller NUMA) when possible
++        int remaining = T;
++        if (remaining > 0 && caps[0] > 0) {
++            counts[0] = 1;
++            remaining--;
++        }
++        while (remaining > 0) {
++            int best = -1;
++            double bestScore = -1.0;
++            for (int i = 0; i < K; ++i) {
++                if (counts[i] >= caps[i]) continue;
++                double wi = (weights[i] > 0.0) ? weights[i] : 1e-6;
++                double score = wi / (double)(counts[i] + 1);
++                if (score > bestScore) {
++                    bestScore = score;
++                    best = i;
++                }
++            }
++            if (best < 0) {
++                // Overflow capacities evenly if T > sum(caps)
++                int minIdx = 0;
++                for (int i = 1; i < K; ++i) {
++                    if (counts[i] < counts[minIdx]) minIdx = i;
++                }
++                counts[minIdx]++;
++            } else {
++                counts[best]++;
++            }
++            remaining--;
++        }
++        std::vector<int> assign;
++        assign.reserve(T);
++        for (int i = 0; i < K; ++i) {
++            for (int c = 0; c < counts[i]; ++c) assign.push_back(domList[i]);
++        }
++        return assign;
++    }
++
++    // Sample page NUMA residency of a large buffer using raw Linux SYS_move_pages (zero libnuma dependency)
++    bool sampleBufferNumaPages(const void* ptr, size_t nBytes, std::vector<int>& outCounts) const noexcept {
++        outCounts.assign(numNumaNodes, 0);
++#if defined(__linux__) && defined(SYS_move_pages)
++        if (!ptr || nBytes < 65536 || numNumaNodes <= 1) return false;
++        long ps = sysconf(_SC_PAGESIZE);
++        if (ps <= 0) ps = 4096;
++        const uintptr_t pageMask = ~((uintptr_t)ps - 1u);
++        constexpr int kSamples = 128;
++        void* pages[kSamples];
++        int status[kSamples];
++        const auto base = reinterpret_cast<uintptr_t>(ptr);
++        for (int i = 0; i < kSamples; ++i) {
++            size_t off = (size_t)(((double)i + 0.5) / (double)kSamples * (double)nBytes);
++            if (off >= nBytes) off = nBytes - 1;
++            pages[i] = reinterpret_cast<void*>((base + off) & pageMask);
++            status[i] = -1;
++        }
++        long rc = syscall(SYS_move_pages, 0, (unsigned long)kSamples, pages,
++                          static_cast<const int*>(nullptr), status, 0);
++        if (rc != 0) return false;
++        int valid = 0;
++        for (int i = 0; i < kSamples; ++i) {
++            int rawNid = status[i];
++            if (rawNid < 0) continue;
++            for (int ni = 0; ni < numNumaNodes; ++ni) {
++                if (numaIds[ni] == rawNid) {
++                    outCounts[ni]++;
++                    valid++;
++                    break;
++                }
++            }
++        }
++        return valid >= 16;
++#else
++        (void)ptr;
++        (void)nBytes;
++        return false;
++#endif
++    }
++
+     // Build per-thread domain assignment; -1 indicates unconstrained (restore baseAllowedMask).
+     // Indices [0 .. nL3Domains-1] select an L3 domain; [nL3Domains + ni] selects whole NUMA node ni.
+-    std::vector<int> buildDomainAssignment(int T) const {
++    std::vector<int> buildAdaptiveDomainAssignment(int T, const void* factorValues = nullptr,
++                                                   size_t factorBytes = 0) const {
+         if (T <= 0) return {};
+         const AffinityPolicy pol = GetAffinityPolicy();
+         if (pol == AffinityPolicy::Off || (nL3Domains <= 1 && numNumaNodes <= 1)) {
+             return std::vector<int>(T, -1);
+         }
+ 
+-        auto spreadOverDoms = [&](const std::vector<int>& domList) -> std::vector<int> {
+-            std::vector<int> assign;
+-            assign.reserve(T);
+-            std::vector<int> used(domList.size(), 0);
+-            for (int t = 0; t < T; ++t) {
+-                int bestIdx = 0;
+-                double bestRatio = 1e30;
+-                for (size_t i = 0; i < domList.size(); ++i) {
+-                    int d = domList[i];
+-                    double ratio = (double)used[i] / (double)std::max(1, domainPhysCount[d]);
+-                    if (ratio < bestRatio) {
+-                        bestRatio = ratio;
+-                        bestIdx = (int)i;
++        const int anchorNi = callerNumaIdx();
++
++        if (pol == AffinityPolicy::Local) {
++            return std::vector<int>(T, nL3Domains + anchorNi);
++        }
++
++        // Helper: contiguous socket-ordered assignment across a NUMA subset
++        auto buildNumaContiguous = [&](const std::vector<int>& numaList,
++                                       const std::vector<double>& weights) -> std::vector<int> {
++            std::vector<int> doms;
++            std::vector<int> caps;
++            doms.reserve(numaList.size());
++            caps.reserve(numaList.size());
++            for (int ni : numaList) {
++                doms.push_back(nL3Domains + ni);
++                caps.push_back(std::max(1, numaPhysCount[ni]));
++            }
++            return assignContiguousWeighted(T, doms, weights, caps);
++        };
++
++        auto buildPageWeightedNuma = [&]() -> std::vector<int> {
++            std::vector<int> order = orderedNumaIndices(anchorNi);
++            std::vector<int> pageCounts;
++            std::vector<double> weights(order.size(), 1.0);
++            if (sampleBufferNumaPages(factorValues, factorBytes, pageCounts)) {
++                int totalPages = 0;
++                for (int c : pageCounts) totalPages += c;
++                if (totalPages > 0) {
++                    for (size_t i = 0; i < order.size(); ++i) {
++                        double frac = (double)pageCounts[order[i]] / (double)totalPages;
++                        // Blend 85% measured page distribution + 15% uniform floor for active controllers
++                        weights[i] = (frac >= 0.05) ? (0.85 * frac + 0.15 / (double)order.size()) : 0.02;
+                     }
+                 }
+-                assign.push_back(domList[bestIdx]);
+-                used[bestIdx]++;
+             }
+-            return assign;
++            return buildNumaContiguous(order, weights);
+         };
+ 
+-        if (pol == AffinityPolicy::Local) {
+-            int ni = callerNumaIdx();
+-            return std::vector<int>(T, nL3Domains + ni);
++        if (pol == AffinityPolicy::Numa && numNumaNodes > 1) {
++            return buildPageWeightedNuma();
+         }
+ 
+         if (pol == AffinityPolicy::Auto) {
+@@ -456,23 +635,56 @@ struct CpuTopology {
+             if (totalAllowed <= T) {
+                 return std::vector<int>(T, -1);
+             }
+-            // On multi-NUMA systems, Factorize() allocates factor pages across all NUMA nodes via unpinned OpenMP,
+-            // so pinning backsolve to a single NUMA node halves/quarters aggregate DRAM bandwidth and L3 cache.
+-            // Leave multi-NUMA unconstrained so all memory controllers stay active.
+             if (numNumaNodes > 1) {
++                // Hierarchical multi-NUMA (e.g. 2-socket x 2-die 4-NUMA ARM64 where intra-socket dist=12,
++                // cross-socket dist=35..40): deterministic socket/page-aware contiguous placement eliminates
++                // cross-socket OS migration jitter and 8-thread remote-barrier overhead.
++                // Uniform 2-NUMA (e.g. 2-socket Intel Xeon, dist=20): leave unconstrained (proven optimal).
++                if (numNumaNodes >= 4 && maxNumaDist >= 25) {
++                    std::vector<int> localSocketNodes;
++                    int localSocketCores = 0;
++                    for (int ni : orderedNumaIndices(anchorNi)) {
++                        if (numaDistance(anchorNi, ni) <= 16) {
++                            localSocketNodes.push_back(ni);
++                            localSocketCores += numaPhysCount[ni];
++                        }
++                    }
++                    const bool smallFactor = (factorBytes > 0 && factorBytes < 256ULL * 1024ULL * 1024ULL);
++                    if (!localSocketNodes.empty() && T <= localSocketCores && (T <= 8 || smallFactor)) {
++                        std::vector<double> eq(localSocketNodes.size(), 1.0);
++                        return buildNumaContiguous(localSocketNodes, eq);
++                    }
++                    return buildPageWeightedNuma();
++                }
+                 return std::vector<int>(T, -1);
+             }
+             // Single-NUMA UMA:
+             // On high-thread full-chip runs (T > totalPhysCores / 2), leaving OS unconstrained is 2%~4.5% faster.
+-            // On partial-chip runs (e.g. T=8 on 32C 4-CCD EPYC), spread across L3 domains for aggregate L3 bandwidth.
++            // On partial-chip runs (e.g. T=8 on 32C 4-CCD EPYC), spread contiguously across L3 domains.
+             if (T > totalPhysCores / 2) {
+                 return std::vector<int>(T, -1);
+             }
+         }
+ 
++        // Contiguous L3/NUMA spread (AffinityPolicy::On or UMA partial-chip Auto)
++        if (numNumaNodes > 1) {
++            std::vector<int> order = orderedNumaIndices(anchorNi);
++            std::vector<double> eq(order.size(), 1.0);
++            return buildNumaContiguous(order, eq);
++        }
+         std::vector<int> allDoms(nL3Domains);
+-        for (int d = 0; d < nL3Domains; ++d) allDoms[d] = d;
+-        return spreadOverDoms(allDoms);
++        std::vector<double> w(nL3Domains, 1.0);
++        std::vector<int> caps(nL3Domains, 1);
++        for (int d = 0; d < nL3Domains; ++d) {
++            allDoms[d] = d;
++            caps[d] = std::max(1, domainPhysCount[d]);
++            w[d] = (double)caps[d];
++        }
++        return assignContiguousWeighted(T, allDoms, w, caps);
++    }
++
++    std::vector<int> buildDomainAssignment(int T) const {
++        return buildAdaptiveDomainAssignment(T, nullptr, 0);
+     }
+ 
+     // Adaptive per-thread topPriv capacity (doubles) scaled to active L3 cache budget
+@@ -480,7 +692,7 @@ struct CpuTopology {
+         size_t totalL3 = l3DomainBytes * (size_t)std::max(1, nL3Domains);
+         size_t perThreadBytes = totalL3 / (size_t)std::max(1, 2 * T);
+         size_t doubles = perThreadBytes / sizeof(double);
+-        return std::clamp<size_t>(doubles, 65536ULL, 262144ULL);
++        return std::clamp<size_t>(doubles, 65536ULL, 524288ULL);
+     }
+ };
+ 
+@@ -513,7 +725,7 @@ struct alignas(64) SpinBarrier {
+         } else {
+             int spins = 0;
+             while (phase.load(std::memory_order_acquire) != nextPhase) {
+-                if (++spins < 4096) {
++                if (++spins < kBarrierSpinLimit) {
+                     CpuSpinPause();
+                 } else {
+                     std::this_thread::yield();
+@@ -556,7 +768,7 @@ private:
+             uint64_t g = self->reqGen.load(std::memory_order_acquire);
+             if (g == myGen) {
+                 bool woke = false;
+-                for (int spin = 0; spin < 32000; ++spin) {
++                for (int spin = 0; spin < kPoolIdleSpinLimit; ++spin) {
+                     CpuSpinPause();
+                     g = self->reqGen.load(std::memory_order_acquire);
+                     if (g != myGen || stop_.load(std::memory_order_relaxed)) {
+@@ -665,7 +877,7 @@ public:
+             Worker* w = workers_[wIdx].get();
+             int spins = 0;
+             while (w->ackGen.load(std::memory_order_acquire) != nextGen) {
+-                if (++spins < 4096) {
++                if (++spins < kBarrierSpinLimit) {
+                     CpuSpinPause();
+                 } else {
+                     std::this_thread::yield();
+diff --git a/src/simd_kernels.hpp b/src/simd_kernels.hpp
+index d1da09f..96d8811 100644
+--- a/src/simd_kernels.hpp
++++ b/src/simd_kernels.hpp
+@@ -76,7 +76,7 @@ struct SimdKernels {
+ };
+ 
+ // ============================================================================
+-// Common Scatter Helper for Single-RHS Chunked Register-Blocked Kernels
++// Common Scatter & Small-Panel Helpers for Single-RHS Kernels
+ // ============================================================================
+ template <int Mode>
+ inline void ScatterTmpChunk1(int r0, int cnt, const double* __restrict tmp,
+@@ -87,34 +87,142 @@ inline void ScatterTmpChunk1(int r0, int cnt, const double* __restrict tmp,
+                              double* __restrict topBuf,
+                              int& topDirtyLo, int& topDirtyHi) noexcept {
+     if constexpr (Mode == 0) {
+-        for (int k = 0; k < cnt; ++k) {
+-            if (k + 12 < cnt) PrefetchReadT0(&x[rowIds[r0 + k + 12]]);
+-            x[rowIds[r0 + k]] -= tmp[k];
++        const int32_t* __restrict rPtr = rowIds + r0;
++        int k = 0;
++        for (; k + 16 < cnt; ++k) {
++            PrefetchWriteT0(&x[rPtr[k + 16]]);
++            x[rPtr[k]] -= tmp[k];
++        }
++        for (; k < cnt; ++k) {
++            x[rPtr[k]] -= tmp[k];
+         }
+     } else if constexpr (Mode == 1) {
++        const int32_t* __restrict rPtr = rowIds + r0;
+         int k = 0;
+-        while (k < cnt && rowIds[r0 + k] < colHi) {
+-            x[rowIds[r0 + k]] -= tmp[k];
++        while (k < cnt && rPtr[k] < colHi) {
++            if (k + 16 < cnt) PrefetchWriteT0(&x[rPtr[k + 16]]);
++            x[rPtr[k]] -= tmp[k];
+             ++k;
+         }
+         for (; k < cnt; ++k) {
+-            int tc = colToTop[rowIds[r0 + k]];
++            int tc = colToTop[rPtr[k]];
+             if (tc < topDirtyLo) topDirtyLo = tc;
+             if (tc > topDirtyHi) topDirtyHi = tc;
+             topBuf[tc] += tmp[k];
+         }
+     } else if constexpr (Mode == 2) {
++        const int32_t* __restrict rPtr = rowIds + r0;
+         int k = 0;
+-        while (k < cnt && rowIds[r0 + k] < colHi) {
+-            x[rowIds[r0 + k]] -= tmp[k];
++        while (k < cnt && rPtr[k] < colHi) {
++            x[rPtr[k]] -= tmp[k];
+             ++k;
+         }
+-        for (; k < cnt; ++k) AtomicSubDouble(&x[rowIds[r0 + k]], tmp[k]);
++        for (; k < cnt; ++k) AtomicSubDouble(&x[rPtr[k]], tmp[k]);
+     } else {
+-        for (int k = 0; k < cnt; ++k) AtomicSubDouble(&x[rowIds[r0 + k]], tmp[k]);
++        const int32_t* __restrict rPtr = rowIds + r0;
++        for (int k = 0; k < cnt; ++k) AtomicSubDouble(&x[rPtr[k]], tmp[k]);
+     }
+ }
+ 
++// Fast direct-register path for tiny m or tiny cnt in L21^T (eliminates uBuf STLF stalls & horizontal reduce overhead)
++inline bool HandleSmallL21TransGather1(int m, int lda, int rBeg, int rEnd, int minVecCnt,
++                                       const double* __restrict panel,
++                                       const int32_t* __restrict rowIds,
++                                       const double* __restrict x,
++                                       double* __restrict wOut) noexcept {
++    const int cnt = rEnd - rBeg;
++    if (cnt <= 0) {
++        std::fill_n(wOut, (size_t)m, 0.0);
++        return true;
++    }
++    const int32_t* __restrict rPtr = rowIds + rBeg;
++    if (m == 1) {
++        const double* __restrict c0 = panel + rBeg;
++        double s0 = 0.0;
++        int k = 0;
++        for (; k + 16 < cnt; ++k) {
++            PrefetchReadT0(&x[rPtr[k + 16]]);
++            s0 += c0[k] * x[rPtr[k]];
++        }
++        for (; k < cnt; ++k) s0 += c0[k] * x[rPtr[k]];
++        wOut[0] = s0;
++        return true;
++    }
++    if (m == 2) {
++        const double* __restrict c0 = panel + rBeg;
++        const double* __restrict c1 = c0 + lda;
++        double s0 = 0.0, s1 = 0.0;
++        int k = 0;
++        for (; k + 16 < cnt; ++k) {
++            PrefetchReadT0(&x[rPtr[k + 16]]);
++            const double xv = x[rPtr[k]];
++            s0 += c0[k] * xv;
++            s1 += c1[k] * xv;
++        }
++        for (; k < cnt; ++k) {
++            const double xv = x[rPtr[k]];
++            s0 += c0[k] * xv;
++            s1 += c1[k] * xv;
++        }
++        wOut[0] = s0;
++        wOut[1] = s1;
++        return true;
++    }
++    if (m == 3 && cnt <= 64) {
++        const double* __restrict c0 = panel + rBeg;
++        const double* __restrict c1 = c0 + lda;
++        const double* __restrict c2 = c1 + lda;
++        double s0 = 0.0, s1 = 0.0, s2 = 0.0;
++        for (int k = 0; k < cnt; ++k) {
++            const double xv = x[rPtr[k]];
++            s0 += c0[k] * xv;
++            s1 += c1[k] * xv;
++            s2 += c2[k] * xv;
++        }
++        wOut[0] = s0; wOut[1] = s1; wOut[2] = s2;
++        return true;
++    }
++    if (m == 4 && cnt <= 64) {
++        const double* __restrict c0 = panel + rBeg;
++        const double* __restrict c1 = c0 + lda;
++        const double* __restrict c2 = c1 + lda;
++        const double* __restrict c3 = c2 + lda;
++        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
++        for (int k = 0; k < cnt; ++k) {
++            const double xv = x[rPtr[k]];
++            s0 += c0[k] * xv;
++            s1 += c1[k] * xv;
++            s2 += c2[k] * xv;
++            s3 += c3[k] * xv;
++        }
++        wOut[0] = s0; wOut[1] = s1; wOut[2] = s2; wOut[3] = s3;
++        return true;
++    }
++    if (cnt < minVecCnt && cnt <= 32) {
++        double uSmall[32];
++        for (int k = 0; k < cnt; ++k) uSmall[k] = x[rPtr[k]];
++        int col = 0;
++        for (; col + 4 <= m; col += 4) {
++            const double* __restrict c0 = panel + (size_t)col * lda + rBeg;
++            const double* __restrict c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
++            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
++            for (int k = 0; k < cnt; ++k) {
++                const double uk = uSmall[k];
++                s0 += c0[k] * uk; s1 += c1[k] * uk; s2 += c2[k] * uk; s3 += c3[k] * uk;
++            }
++            wOut[col + 0] = s0; wOut[col + 1] = s1; wOut[col + 2] = s2; wOut[col + 3] = s3;
++        }
++        for (; col < m; ++col) {
++            const double* __restrict c0 = panel + (size_t)col * lda + rBeg;
++            double s0 = 0.0;
++            for (int k = 0; k < cnt; ++k) s0 += c0[k] * uSmall[k];
++            wOut[col] = s0;
++        }
++        return true;
++    }
++    return false;
++}
++
+ template <int Mode>
+ inline bool HandleSmallML21Scatter1(int m, int lda, int rBeg, int rEnd,
+                                     const double* __restrict panel,
+@@ -240,6 +348,37 @@ inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda,
+     }
+ }
+ 
++inline bool L21GemvTileColOuter1(int m, int lda, int r0, int len,
++                                 const double* __restrict panel, const double* __restrict curX,
++                                 double* __restrict acc) noexcept {
++    bool inited = false;
++    int col = 0;
++    for (; col + 4 <= m; col += 4) {
++        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
++        if (x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0) continue;
++        const double* p0 = panel + (size_t)col * lda + r0;
++        const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
++        if (!inited) {
++            for (int k = 0; k < len; ++k) acc[k] = p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3;
++            inited = true;
++        } else {
++            for (int k = 0; k < len; ++k) acc[k] += p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3;
++        }
++    }
++    for (; col < m; ++col) {
++        const double x0 = curX[col];
++        if (x0 == 0.0) continue;
++        const double* p0 = panel + (size_t)col * lda + r0;
++        if (!inited) {
++            for (int k = 0; k < len; ++k) acc[k] = p0[k] * x0;
++            inited = true;
++        } else {
++            for (int k = 0; k < len; ++k) acc[k] += p0[k] * x0;
++        }
++    }
++    return inited;
++}
++
+ template <int Mode>
+ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
+                      const double* __restrict panel, const double* __restrict curX,
+@@ -250,6 +389,16 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
+     if (HandleSmallML21Scatter1<Mode>(m, lda, rBeg, rEnd, panel, curX, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi)) {
+         return;
+     }
++    if (m >= 16 && (rEnd - rBeg) >= 128) {
++        alignas(64) double acc[1024];
++        for (int r0 = rBeg; r0 < rEnd; r0 += 1024) {
++            const int len = std::min(1024, rEnd - r0);
++            if (L21GemvTileColOuter1(m, lda, r0, len, panel, curX, acc)) {
++                ScatterTmpChunk1<Mode>(r0, len, acc, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
++            }
++        }
++        return;
++    }
+     alignas(64) double tmp[32];
+     int r0 = rBeg;
+     for (; r0 + 32 <= rEnd; r0 += 32) {
+@@ -572,6 +721,15 @@ inline double Hsum256(__m256d v) noexcept {
+     return _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s)));
+ }
+ 
++// Parallel 4-vector horizontal reduction -> [sum(s0), sum(s1), sum(s2), sum(s3)]
++inline __m256d Hsum4x256(__m256d s0, __m256d s1, __m256d s2, __m256d s3) noexcept {
++    __m256d t0 = _mm256_add_pd(_mm256_unpacklo_pd(s0, s1), _mm256_unpackhi_pd(s0, s1));
++    __m256d t1 = _mm256_add_pd(_mm256_unpacklo_pd(s2, s3), _mm256_unpackhi_pd(s2, s3));
++    __m128d r01 = _mm_add_pd(_mm256_castpd256_pd128(t0), _mm256_extractf128_pd(t0, 1));
++    __m128d r23 = _mm_add_pd(_mm256_castpd256_pd128(t1), _mm256_extractf128_pd(t1, 1));
++    return _mm256_insertf128_pd(_mm256_castpd128_pd256(r01), r23, 1);
++}
++
+ inline void UnitLowerTrsv1(int m, const double* __restrict panel, int lda, double* __restrict w) noexcept {
+     int col = 0;
+     for (; col + 4 <= m; col += 4) {
+@@ -640,7 +798,9 @@ inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda,
+             s2 = _mm256_fmadd_pd(_mm256_loadu_pd(c2 + row), vx, s2);
+             s3 = _mm256_fmadd_pd(_mm256_loadu_pd(c3 + row), vx, s3);
+         }
+-        double d0 = Hsum256(s0), d1 = Hsum256(s1), d2 = Hsum256(s2), d3 = Hsum256(s3);
++        alignas(32) double d[4];
++        _mm256_store_pd(d, Hsum4x256(s0, s1, s2, s3));
++        double d0 = d[0], d1 = d[1], d2 = d[2], d3 = d[3];
+         for (; row < m; ++row) {
+             const double xr = x[row];
+             d0 += c0[row] * xr; d1 += c1[row] * xr; d2 += c2[row] * xr; d3 += c3[row] * xr;
+@@ -663,6 +823,114 @@ inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda,
+     }
+ }
+ 
++// Column-outer L1-tiled GEMV kernel into contiguous output buffer (8 KB tile, col += 8).
++// Eliminates TLB thrashing across large-lda columns while keeping L1 store ratio at 1:8 FMAs (9/16 YMM regs).
++inline bool L21GemvTileColOuter1(int m, int lda, int r0, int len,
++                                 const double* __restrict panel, const double* __restrict curX,
++                                 double* __restrict acc) noexcept {
++    bool inited = false;
++    int col = 0;
++    for (; col + 8 <= m; col += 8) {
++        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
++        const double x4 = curX[col + 4], x5 = curX[col + 5], x6 = curX[col + 6], x7 = curX[col + 7];
++        if (x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0 &&
++            x4 == 0.0 && x5 == 0.0 && x6 == 0.0 && x7 == 0.0) continue;
++        __m256d vx0 = _mm256_set1_pd(x0), vx1 = _mm256_set1_pd(x1);
++        __m256d vx2 = _mm256_set1_pd(x2), vx3 = _mm256_set1_pd(x3);
++        __m256d vx4 = _mm256_set1_pd(x4), vx5 = _mm256_set1_pd(x5);
++        __m256d vx6 = _mm256_set1_pd(x6), vx7 = _mm256_set1_pd(x7);
++        const double* p0 = panel + (size_t)col * lda + r0;
++        const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
++        const double* p4 = p3 + lda, *p5 = p4 + lda, *p6 = p5 + lda, *p7 = p6 + lda;
++        int k = 0;
++        if (!inited) {
++            for (; k + 4 <= len; k += 4) {
++                __m256d a = _mm256_mul_pd(_mm256_loadu_pd(p0 + k), vx0);
++                a = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + k), vx1, a);
++                a = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + k), vx2, a);
++                a = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + k), vx3, a);
++                a = _mm256_fmadd_pd(_mm256_loadu_pd(p4 + k), vx4, a);
++                a = _mm256_fmadd_pd(_mm256_loadu_pd(p5 + k), vx5, a);
++                a = _mm256_fmadd_pd(_mm256_loadu_pd(p6 + k), vx6, a);
++                a = _mm256_fmadd_pd(_mm256_loadu_pd(p7 + k), vx7, a);
++                _mm256_storeu_pd(acc + k, a);
++            }
++            for (; k < len; ++k) {
++                acc[k] = p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3 +
++                         p4[k] * x4 + p5[k] * x5 + p6[k] * x6 + p7[k] * x7;
++            }
++            inited = true;
++        } else {
++            for (; k + 4 <= len; k += 4) {
++                __m256d a = _mm256_loadu_pd(acc + k);
++                a = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + k), vx0, a);
++                a = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + k), vx1, a);
++                a = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + k), vx2, a);
++                a = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + k), vx3, a);
++                a = _mm256_fmadd_pd(_mm256_loadu_pd(p4 + k), vx4, a);
++                a = _mm256_fmadd_pd(_mm256_loadu_pd(p5 + k), vx5, a);
++                a = _mm256_fmadd_pd(_mm256_loadu_pd(p6 + k), vx6, a);
++                a = _mm256_fmadd_pd(_mm256_loadu_pd(p7 + k), vx7, a);
++                _mm256_storeu_pd(acc + k, a);
++            }
++            for (; k < len; ++k) {
++                acc[k] += p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3 +
++                          p4[k] * x4 + p5[k] * x5 + p6[k] * x6 + p7[k] * x7;
++            }
++        }
++    }
++    if (col + 4 <= m) {
++        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
++        if (x0 != 0.0 || x1 != 0.0 || x2 != 0.0 || x3 != 0.0) {
++            __m256d vx0 = _mm256_set1_pd(x0), vx1 = _mm256_set1_pd(x1);
++            __m256d vx2 = _mm256_set1_pd(x2), vx3 = _mm256_set1_pd(x3);
++            const double* p0 = panel + (size_t)col * lda + r0;
++            const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
++            int k = 0;
++            if (!inited) {
++                for (; k + 4 <= len; k += 4) {
++                    __m256d a = _mm256_mul_pd(_mm256_loadu_pd(p0 + k), vx0);
++                    a = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + k), vx1, a);
++                    a = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + k), vx2, a);
++                    a = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + k), vx3, a);
++                    _mm256_storeu_pd(acc + k, a);
++                }
++                for (; k < len; ++k) acc[k] = p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3;
++                inited = true;
++            } else {
++                for (; k + 4 <= len; k += 4) {
++                    __m256d a = _mm256_loadu_pd(acc + k);
++                    a = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + k), vx0, a);
++                    a = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + k), vx1, a);
++                    a = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + k), vx2, a);
++                    a = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + k), vx3, a);
++                    _mm256_storeu_pd(acc + k, a);
++                }
++                for (; k < len; ++k) acc[k] += p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3;
++            }
++        }
++        col += 4;
++    }
++    for (; col < m; ++col) {
++        const double x0 = curX[col];
++        if (x0 == 0.0) continue;
++        __m256d vx0 = _mm256_set1_pd(x0);
++        const double* p0 = panel + (size_t)col * lda + r0;
++        int k = 0;
++        if (!inited) {
++            for (; k + 4 <= len; k += 4) _mm256_storeu_pd(acc + k, _mm256_mul_pd(_mm256_loadu_pd(p0 + k), vx0));
++            for (; k < len; ++k) acc[k] = p0[k] * x0;
++            inited = true;
++        } else {
++            for (; k + 4 <= len; k += 4) {
++                _mm256_storeu_pd(acc + k, _mm256_fmadd_pd(_mm256_loadu_pd(p0 + k), vx0, _mm256_loadu_pd(acc + k)));
++            }
++            for (; k < len; ++k) acc[k] += p0[k] * x0;
++        }
++    }
++    return inited;
++}
++
+ template <int Mode>
+ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
+                      const double* __restrict panel, const double* __restrict curX,
+@@ -673,6 +941,16 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
+     if (HandleSmallML21Scatter1<Mode>(m, lda, rBeg, rEnd, panel, curX, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi)) {
+         return;
+     }
++    if (m >= 16 && (rEnd - rBeg) >= 128) {
++        alignas(64) double acc[1024];
++        for (int r0 = rBeg; r0 < rEnd; r0 += 1024) {
++            const int len = std::min(1024, rEnd - r0);
++            if (L21GemvTileColOuter1(m, lda, r0, len, panel, curX, acc)) {
++                ScatterTmpChunk1<Mode>(r0, len, acc, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
++            }
++        }
++        return;
++    }
+     alignas(64) double tmp[32];
+     int r0 = rBeg;
+     // 32-row x 4-column register-blocked AVX2 kernel (8 accumulators + 4 broadcasts = 12 of 16 YMM regs)
+@@ -783,6 +1061,15 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
+                           const double* __restrict curX, double* __restrict outBuf) noexcept {
+     const int cnt = lda - m;
+     if (cnt <= 0) return;
++    if (m >= 16 && cnt >= 128) {
++        for (int r0 = m; r0 < lda; r0 += 1024) {
++            const int len = std::min(1024, lda - r0);
++            if (!L21GemvTileColOuter1(m, lda, r0, len, panel, curX, outBuf + (r0 - m))) {
++                std::fill_n(outBuf + (r0 - m), (size_t)len, 0.0);
++            }
++        }
++        return;
++    }
+     int r0 = m;
+     for (; r0 + 32 <= lda; r0 += 32) {
+         __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
+@@ -866,101 +1153,113 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
+ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
+                                 const double* __restrict panel, const int32_t* __restrict rowIds,
+                                 const double* __restrict x, double* __restrict uBuf, double* __restrict wOut) noexcept {
+-    const int cnt = rEnd - rBeg;
+-    if (cnt <= 0) {
+-        std::fill_n(wOut, (size_t)m, 0.0);
+-        return;
+-    }
+-    if (m == 1) {
+-        const double* c0 = panel + rBeg;
+-        double s0 = 0.0;
+-        for (int k = 0; k < cnt; ++k) s0 += c0[k] * x[rowIds[rBeg + k]];
+-        wOut[0] = s0;
++    if (HandleSmallL21TransGather1(m, lda, rBeg, rEnd, 4, panel, rowIds, x, wOut)) {
+         return;
+     }
+-    if (m == 2) {
+-        const double* c0 = panel + rBeg;
+-        const double* c1 = panel + lda + rBeg;
+-        double s0 = 0.0, s1 = 0.0;
+-        for (int k = 0; k < cnt; ++k) {
+-            const double xv = x[rowIds[rBeg + k]];
+-            s0 += c0[k] * xv; s1 += c1[k] * xv;
++    const int cnt = rEnd - rBeg;
++    constexpr int kBlock = 2048;
++    const int step = (cnt <= kBlock || m <= 16) ? cnt : kBlock;
++    for (int k0 = 0; k0 < cnt; k0 += step) {
++        const int len = std::min(step, cnt - k0);
++        const bool accumulate = (k0 > 0);
++        const int32_t* __restrict rPtr = rowIds + rBeg + k0;
++        // Vector-store gather into uBuf[0..len-1]: matching 32-byte store width eliminates STLF stalls
++        int gk = 0;
++        for (; gk + 4 <= len; gk += 4) {
++            if (gk + 24 < len) {
++                PrefetchReadT0(&x[rPtr[gk + 24]]);
++                PrefetchReadT0(&x[rPtr[gk + 25]]);
++                PrefetchReadT0(&x[rPtr[gk + 26]]);
++                PrefetchReadT0(&x[rPtr[gk + 27]]);
++            }
++            __m256d vg = _mm256_set_pd(x[rPtr[gk + 3]], x[rPtr[gk + 2]], x[rPtr[gk + 1]], x[rPtr[gk + 0]]);
++            _mm256_store_pd(uBuf + gk, vg);
+         }
+-        wOut[0] = s0; wOut[1] = s1;
+-        return;
+-    }
+-    for (int k = 0; k < cnt; ++k) {
+-        if (k + 20 < cnt) PrefetchReadT0(&x[rowIds[rBeg + k + 20]]);
+-        uBuf[k] = x[rowIds[rBeg + k]];
+-    }
+-    int col = 0;
+-    for (; col + 8 <= m; col += 8) {
+-        const double* c0 = panel + (size_t)(col + 0) * lda + rBeg;
+-        const double* c1 = panel + (size_t)(col + 1) * lda + rBeg;
+-        const double* c2 = panel + (size_t)(col + 2) * lda + rBeg;
+-        const double* c3 = panel + (size_t)(col + 3) * lda + rBeg;
+-        const double* c4 = panel + (size_t)(col + 4) * lda + rBeg;
+-        const double* c5 = panel + (size_t)(col + 5) * lda + rBeg;
+-        const double* c6 = panel + (size_t)(col + 6) * lda + rBeg;
+-        const double* c7 = panel + (size_t)(col + 7) * lda + rBeg;
++        for (; gk < len; ++gk) uBuf[gk] = x[rPtr[gk]];
+ 
+-        __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
+-        __m256d s2 = _mm256_setzero_pd(), s3 = _mm256_setzero_pd();
+-        __m256d s4 = _mm256_setzero_pd(), s5 = _mm256_setzero_pd();
+-        __m256d s6 = _mm256_setzero_pd(), s7 = _mm256_setzero_pd();
++        int col = 0;
++        for (; col + 8 <= m; col += 8) {
++            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg + k0;
++            const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
++            const double* c4 = c3 + lda, *c5 = c4 + lda, *c6 = c5 + lda, *c7 = c6 + lda;
+ 
+-        int k = 0;
+-        for (; k + 4 <= cnt; k += 4) {
+-            __m256d vu = _mm256_load_pd(uBuf + k);
+-            s0 = _mm256_fmadd_pd(_mm256_loadu_pd(c0 + k), vu, s0);
+-            s1 = _mm256_fmadd_pd(_mm256_loadu_pd(c1 + k), vu, s1);
+-            s2 = _mm256_fmadd_pd(_mm256_loadu_pd(c2 + k), vu, s2);
+-            s3 = _mm256_fmadd_pd(_mm256_loadu_pd(c3 + k), vu, s3);
+-            s4 = _mm256_fmadd_pd(_mm256_loadu_pd(c4 + k), vu, s4);
+-            s5 = _mm256_fmadd_pd(_mm256_loadu_pd(c5 + k), vu, s5);
+-            s6 = _mm256_fmadd_pd(_mm256_loadu_pd(c6 + k), vu, s6);
+-            s7 = _mm256_fmadd_pd(_mm256_loadu_pd(c7 + k), vu, s7);
+-        }
+-        double d0 = Hsum256(s0), d1 = Hsum256(s1), d2 = Hsum256(s2), d3 = Hsum256(s3);
+-        double d4 = Hsum256(s4), d5 = Hsum256(s5), d6 = Hsum256(s6), d7 = Hsum256(s7);
+-        for (; k < cnt; ++k) {
+-            const double uk = uBuf[k];
+-            d0 += c0[k] * uk; d1 += c1[k] * uk; d2 += c2[k] * uk; d3 += c3[k] * uk;
+-            d4 += c4[k] * uk; d5 += c5[k] * uk; d6 += c6[k] * uk; d7 += c7[k] * uk;
++            __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
++            __m256d s2 = _mm256_setzero_pd(), s3 = _mm256_setzero_pd();
++            __m256d s4 = _mm256_setzero_pd(), s5 = _mm256_setzero_pd();
++            __m256d s6 = _mm256_setzero_pd(), s7 = _mm256_setzero_pd();
++
++            int k = 0;
++            for (; k + 4 <= len; k += 4) {
++                __m256d vu = _mm256_load_pd(uBuf + k);
++                s0 = _mm256_fmadd_pd(_mm256_loadu_pd(c0 + k), vu, s0);
++                s1 = _mm256_fmadd_pd(_mm256_loadu_pd(c1 + k), vu, s1);
++                s2 = _mm256_fmadd_pd(_mm256_loadu_pd(c2 + k), vu, s2);
++                s3 = _mm256_fmadd_pd(_mm256_loadu_pd(c3 + k), vu, s3);
++                s4 = _mm256_fmadd_pd(_mm256_loadu_pd(c4 + k), vu, s4);
++                s5 = _mm256_fmadd_pd(_mm256_loadu_pd(c5 + k), vu, s5);
++                s6 = _mm256_fmadd_pd(_mm256_loadu_pd(c6 + k), vu, s6);
++                s7 = _mm256_fmadd_pd(_mm256_loadu_pd(c7 + k), vu, s7);
++            }
++            __m256d h0 = Hsum4x256(s0, s1, s2, s3);
++            __m256d h1 = Hsum4x256(s4, s5, s6, s7);
++            if (k < len) {
++                alignas(32) double d[8];
++                _mm256_store_pd(d + 0, h0);
++                _mm256_store_pd(d + 4, h1);
++                for (; k < len; ++k) {
++                    const double uk = uBuf[k];
++                    d[0] += c0[k] * uk; d[1] += c1[k] * uk; d[2] += c2[k] * uk; d[3] += c3[k] * uk;
++                    d[4] += c4[k] * uk; d[5] += c5[k] * uk; d[6] += c6[k] * uk; d[7] += c7[k] * uk;
++                }
++                h0 = _mm256_load_pd(d + 0);
++                h1 = _mm256_load_pd(d + 4);
++            }
++            if (!accumulate) {
++                _mm256_storeu_pd(wOut + col + 0, h0);
++                _mm256_storeu_pd(wOut + col + 4, h1);
++            } else {
++                _mm256_storeu_pd(wOut + col + 0, _mm256_add_pd(_mm256_loadu_pd(wOut + col + 0), h0));
++                _mm256_storeu_pd(wOut + col + 4, _mm256_add_pd(_mm256_loadu_pd(wOut + col + 4), h1));
++            }
+         }
+-        wOut[col + 0] = d0; wOut[col + 1] = d1; wOut[col + 2] = d2; wOut[col + 3] = d3;
+-        wOut[col + 4] = d4; wOut[col + 5] = d5; wOut[col + 6] = d6; wOut[col + 7] = d7;
+-    }
+-    for (; col + 4 <= m; col += 4) {
+-        const double* c0 = panel + (size_t)(col + 0) * lda + rBeg;
+-        const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
+-        __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
+-        __m256d s2 = _mm256_setzero_pd(), s3 = _mm256_setzero_pd();
+-        int k = 0;
+-        for (; k + 4 <= cnt; k += 4) {
+-            __m256d vu = _mm256_load_pd(uBuf + k);
+-            s0 = _mm256_fmadd_pd(_mm256_loadu_pd(c0 + k), vu, s0);
+-            s1 = _mm256_fmadd_pd(_mm256_loadu_pd(c1 + k), vu, s1);
+-            s2 = _mm256_fmadd_pd(_mm256_loadu_pd(c2 + k), vu, s2);
+-            s3 = _mm256_fmadd_pd(_mm256_loadu_pd(c3 + k), vu, s3);
+-        }
+-        double d0 = Hsum256(s0), d1 = Hsum256(s1), d2 = Hsum256(s2), d3 = Hsum256(s3);
+-        for (; k < cnt; ++k) {
+-            const double uk = uBuf[k];
+-            d0 += c0[k] * uk; d1 += c1[k] * uk; d2 += c2[k] * uk; d3 += c3[k] * uk;
++        for (; col + 4 <= m; col += 4) {
++            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg + k0;
++            const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
++            __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
++            __m256d s2 = _mm256_setzero_pd(), s3 = _mm256_setzero_pd();
++            int k = 0;
++            for (; k + 4 <= len; k += 4) {
++                __m256d vu = _mm256_load_pd(uBuf + k);
++                s0 = _mm256_fmadd_pd(_mm256_loadu_pd(c0 + k), vu, s0);
++                s1 = _mm256_fmadd_pd(_mm256_loadu_pd(c1 + k), vu, s1);
++                s2 = _mm256_fmadd_pd(_mm256_loadu_pd(c2 + k), vu, s2);
++                s3 = _mm256_fmadd_pd(_mm256_loadu_pd(c3 + k), vu, s3);
++            }
++            __m256d h0 = Hsum4x256(s0, s1, s2, s3);
++            if (k < len) {
++                alignas(32) double d[4];
++                _mm256_store_pd(d, h0);
++                for (; k < len; ++k) {
++                    const double uk = uBuf[k];
++                    d[0] += c0[k] * uk; d[1] += c1[k] * uk; d[2] += c2[k] * uk; d[3] += c3[k] * uk;
++                }
++                h0 = _mm256_load_pd(d);
++            }
++            if (!accumulate) _mm256_storeu_pd(wOut + col, h0);
++            else _mm256_storeu_pd(wOut + col, _mm256_add_pd(_mm256_loadu_pd(wOut + col), h0));
+         }
+-        wOut[col + 0] = d0; wOut[col + 1] = d1; wOut[col + 2] = d2; wOut[col + 3] = d3;
+-    }
+-    for (; col < m; ++col) {
+-        const double* c0 = panel + (size_t)col * lda + rBeg;
+-        __m256d s0 = _mm256_setzero_pd();
+-        int k = 0;
+-        for (; k + 4 <= cnt; k += 4) {
+-            s0 = _mm256_fmadd_pd(_mm256_loadu_pd(c0 + k), _mm256_load_pd(uBuf + k), s0);
++        for (; col < m; ++col) {
++            const double* c0 = panel + (size_t)col * lda + rBeg + k0;
++            __m256d s0 = _mm256_setzero_pd();
++            int k = 0;
++            for (; k + 4 <= len; k += 4) {
++                s0 = _mm256_fmadd_pd(_mm256_loadu_pd(c0 + k), _mm256_load_pd(uBuf + k), s0);
++            }
++            double d0 = Hsum256(s0);
++            for (; k < len; ++k) d0 += c0[k] * uBuf[k];
++            if (!accumulate) wOut[col] = d0;
++            else wOut[col] += d0;
+         }
+-        double d0 = Hsum256(s0);
+-        for (; k < cnt; ++k) d0 += c0[k] * uBuf[k];
+-        wOut[col] = d0;
+     }
+ }
+ 
+@@ -1377,6 +1676,20 @@ inline SimdKernels MakeAvx2Table() noexcept {
+ #endif
+ namespace k_avx512 {
+ 
++// Parallel 4-vector AVX-512F horizontal reduction -> [sum(s0), sum(s1), sum(s2), sum(s3)]
++// Uses only avx512f + avx instructions (no avx512dq/vl required); ~3x fewer instructions than 4x reduce_add_pd.
++inline __m256d Hsum4x512(__m512d s0, __m512d s1, __m512d s2, __m512d s3) noexcept {
++    __m256d a0 = _mm256_add_pd(_mm512_castpd512_pd256(s0), _mm512_extractf64x4_pd(s0, 1));
++    __m256d a1 = _mm256_add_pd(_mm512_castpd512_pd256(s1), _mm512_extractf64x4_pd(s1, 1));
++    __m256d a2 = _mm256_add_pd(_mm512_castpd512_pd256(s2), _mm512_extractf64x4_pd(s2, 1));
++    __m256d a3 = _mm256_add_pd(_mm512_castpd512_pd256(s3), _mm512_extractf64x4_pd(s3, 1));
++    __m256d t0 = _mm256_add_pd(_mm256_unpacklo_pd(a0, a1), _mm256_unpackhi_pd(a0, a1));
++    __m256d t1 = _mm256_add_pd(_mm256_unpacklo_pd(a2, a3), _mm256_unpackhi_pd(a2, a3));
++    __m128d r01 = _mm_add_pd(_mm256_castpd256_pd128(t0), _mm256_extractf128_pd(t0, 1));
++    __m128d r23 = _mm_add_pd(_mm256_castpd256_pd128(t1), _mm256_extractf128_pd(t1, 1));
++    return _mm256_insertf128_pd(_mm256_castpd128_pd256(r01), r23, 1);
++}
++
+ inline void UnitLowerTrsv1(int m, const double* __restrict panel, int lda, double* __restrict w) noexcept {
+     int col = 0;
+     for (; col + 4 <= m; col += 4) {
+@@ -1452,8 +1765,9 @@ inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda,
+             s2 = _mm512_fmadd_pd(_mm512_loadu_pd(c2 + row), vx, s2);
+             s3 = _mm512_fmadd_pd(_mm512_loadu_pd(c3 + row), vx, s3);
+         }
+-        double d0 = _mm512_reduce_add_pd(s0), d1 = _mm512_reduce_add_pd(s1);
+-        double d2 = _mm512_reduce_add_pd(s2), d3 = _mm512_reduce_add_pd(s3);
++        alignas(32) double d[4];
++        _mm256_store_pd(d, Hsum4x512(s0, s1, s2, s3));
++        double d0 = d[0], d1 = d[1], d2 = d[2], d3 = d[3];
+         for (; row < m; ++row) {
+             double xr = x[row];
+             d0 += c0[row] * xr; d1 += c1[row] * xr; d2 += c2[row] * xr; d3 += c3[row] * xr;
+@@ -1476,6 +1790,199 @@ inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda,
+     }
+ }
+ 
++// Column-outer L1-tiled AVX-512 GEMV (8 KB tile, col += 8, k += 16 = 2xZMM):
++// - 8x fewer TLB misses than 128-row kernel (16x vs 64-row) on large-lda dense panels
++// - 8 concurrent 8 KB sequential streams match hardware stream prefetchers
++// - Only 10/32 ZMM regs, 1 L1 load + 1 L1 store per 8 FMAs (zero Ice Lake store-port saturation)
++// - Compact loop body stays 100% inside Decoded uOp Cache
++inline bool L21GemvTileColOuter1(int m, int lda, int r0, int len,
++                                 const double* __restrict panel, const double* __restrict curX,
++                                 double* __restrict acc) noexcept {
++    bool inited = false;
++    int col = 0;
++    for (; col + 8 <= m; col += 8) {
++        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
++        const double x4 = curX[col + 4], x5 = curX[col + 5], x6 = curX[col + 6], x7 = curX[col + 7];
++        if (x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0 &&
++            x4 == 0.0 && x5 == 0.0 && x6 == 0.0 && x7 == 0.0) continue;
++        __m512d vx0 = _mm512_set1_pd(x0), vx1 = _mm512_set1_pd(x1);
++        __m512d vx2 = _mm512_set1_pd(x2), vx3 = _mm512_set1_pd(x3);
++        __m512d vx4 = _mm512_set1_pd(x4), vx5 = _mm512_set1_pd(x5);
++        __m512d vx6 = _mm512_set1_pd(x6), vx7 = _mm512_set1_pd(x7);
++        const double* p0 = panel + (size_t)col * lda + r0;
++        const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
++        const double* p4 = p3 + lda, *p5 = p4 + lda, *p6 = p5 + lda, *p7 = p6 + lda;
++        int k = 0;
++        if (!inited) {
++            for (; k + 16 <= len; k += 16) {
++                __m512d a0 = _mm512_mul_pd(_mm512_loadu_pd(p0 + k), vx0);
++                __m512d a1 = _mm512_mul_pd(_mm512_loadu_pd(p0 + k + 8), vx0);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k), vx1, a0);
++                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k + 8), vx1, a1);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k), vx2, a0);
++                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k + 8), vx2, a1);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k), vx3, a0);
++                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k + 8), vx3, a1);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k), vx4, a0);
++                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k + 8), vx4, a1);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k), vx5, a0);
++                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k + 8), vx5, a1);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k), vx6, a0);
++                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k + 8), vx6, a1);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k), vx7, a0);
++                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k + 8), vx7, a1);
++                _mm512_storeu_pd(acc + k, a0);
++                _mm512_storeu_pd(acc + k + 8, a1);
++            }
++            if (k + 8 <= len) {
++                __m512d a0 = _mm512_mul_pd(_mm512_loadu_pd(p0 + k), vx0);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k), vx1, a0);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k), vx2, a0);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k), vx3, a0);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k), vx4, a0);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k), vx5, a0);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k), vx6, a0);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k), vx7, a0);
++                _mm512_storeu_pd(acc + k, a0);
++                k += 8;
++            }
++            if (k < len) {
++                __mmask8 mask = (__mmask8)((1u << (len - k)) - 1u);
++                __m512d a0 = _mm512_mul_pd(_mm512_maskz_loadu_pd(mask, p0 + k), vx0);
++                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p1 + k), vx1, a0);
++                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p2 + k), vx2, a0);
++                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p3 + k), vx3, a0);
++                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p4 + k), vx4, a0);
++                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p5 + k), vx5, a0);
++                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p6 + k), vx6, a0);
++                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p7 + k), vx7, a0);
++                _mm512_mask_storeu_pd(acc + k, mask, a0);
++            }
++            inited = true;
++        } else {
++            for (; k + 16 <= len; k += 16) {
++                __m512d a0 = _mm512_loadu_pd(acc + k);
++                __m512d a1 = _mm512_loadu_pd(acc + k + 8);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k), vx0, a0);
++                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k + 8), vx0, a1);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k), vx1, a0);
++                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k + 8), vx1, a1);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k), vx2, a0);
++                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k + 8), vx2, a1);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k), vx3, a0);
++                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k + 8), vx3, a1);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k), vx4, a0);
++                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k + 8), vx4, a1);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k), vx5, a0);
++                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k + 8), vx5, a1);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k), vx6, a0);
++                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k + 8), vx6, a1);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k), vx7, a0);
++                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k + 8), vx7, a1);
++                _mm512_storeu_pd(acc + k, a0);
++                _mm512_storeu_pd(acc + k + 8, a1);
++            }
++            if (k + 8 <= len) {
++                __m512d a0 = _mm512_loadu_pd(acc + k);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k), vx0, a0);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k), vx1, a0);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k), vx2, a0);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k), vx3, a0);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k), vx4, a0);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k), vx5, a0);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k), vx6, a0);
++                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k), vx7, a0);
++                _mm512_storeu_pd(acc + k, a0);
++                k += 8;
++            }
++            if (k < len) {
++                __mmask8 mask = (__mmask8)((1u << (len - k)) - 1u);
++                __m512d a0 = _mm512_maskz_loadu_pd(mask, acc + k);
++                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p0 + k), vx0, a0);
++                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p1 + k), vx1, a0);
++                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p2 + k), vx2, a0);
++                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p3 + k), vx3, a0);
++                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p4 + k), vx4, a0);
++                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p5 + k), vx5, a0);
++                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p6 + k), vx6, a0);
++                a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p7 + k), vx7, a0);
++                _mm512_mask_storeu_pd(acc + k, mask, a0);
++            }
++        }
++    }
++    if (col + 4 <= m) {
++        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
++        if (x0 != 0.0 || x1 != 0.0 || x2 != 0.0 || x3 != 0.0) {
++            __m512d vx0 = _mm512_set1_pd(x0), vx1 = _mm512_set1_pd(x1);
++            __m512d vx2 = _mm512_set1_pd(x2), vx3 = _mm512_set1_pd(x3);
++            const double* p0 = panel + (size_t)col * lda + r0;
++            const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
++            int k = 0;
++            if (!inited) {
++                for (; k + 8 <= len; k += 8) {
++                    __m512d a0 = _mm512_mul_pd(_mm512_loadu_pd(p0 + k), vx0);
++                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k), vx1, a0);
++                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k), vx2, a0);
++                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k), vx3, a0);
++                    _mm512_storeu_pd(acc + k, a0);
++                }
++                if (k < len) {
++                    __mmask8 mask = (__mmask8)((1u << (len - k)) - 1u);
++                    __m512d a0 = _mm512_mul_pd(_mm512_maskz_loadu_pd(mask, p0 + k), vx0);
++                    a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p1 + k), vx1, a0);
++                    a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p2 + k), vx2, a0);
++                    a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p3 + k), vx3, a0);
++                    _mm512_mask_storeu_pd(acc + k, mask, a0);
++                }
++                inited = true;
++            } else {
++                for (; k + 8 <= len; k += 8) {
++                    __m512d a0 = _mm512_loadu_pd(acc + k);
++                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k), vx0, a0);
++                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k), vx1, a0);
++                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k), vx2, a0);
++                    a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k), vx3, a0);
++                    _mm512_storeu_pd(acc + k, a0);
++                }
++                if (k < len) {
++                    __mmask8 mask = (__mmask8)((1u << (len - k)) - 1u);
++                    __m512d a0 = _mm512_maskz_loadu_pd(mask, acc + k);
++                    a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p0 + k), vx0, a0);
++                    a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p1 + k), vx1, a0);
++                    a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p2 + k), vx2, a0);
++                    a0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p3 + k), vx3, a0);
++                    _mm512_mask_storeu_pd(acc + k, mask, a0);
++                }
++            }
++        }
++        col += 4;
++    }
++    for (; col < m; ++col) {
++        const double x0 = curX[col];
++        if (x0 == 0.0) continue;
++        __m512d vx0 = _mm512_set1_pd(x0);
++        const double* p0 = panel + (size_t)col * lda + r0;
++        int k = 0;
++        if (!inited) {
++            for (; k + 8 <= len; k += 8) _mm512_storeu_pd(acc + k, _mm512_mul_pd(_mm512_loadu_pd(p0 + k), vx0));
++            if (k < len) {
++                __mmask8 mask = (__mmask8)((1u << (len - k)) - 1u);
++                _mm512_mask_storeu_pd(acc + k, mask, _mm512_mul_pd(_mm512_maskz_loadu_pd(mask, p0 + k), vx0));
++            }
++            inited = true;
++        } else {
++            for (; k + 8 <= len; k += 8) {
++                _mm512_storeu_pd(acc + k, _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k), vx0, _mm512_loadu_pd(acc + k)));
++            }
++            if (k < len) {
++                __mmask8 mask = (__mmask8)((1u << (len - k)) - 1u);
++                _mm512_mask_storeu_pd(acc + k, mask, _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, p0 + k), vx0, _mm512_maskz_loadu_pd(mask, acc + k)));
++            }
++        }
++    }
++    return inited;
++}
++
+ template <int Mode>
+ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
+                      const double* __restrict panel, const double* __restrict curX,
+@@ -1486,130 +1993,18 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
+     if (HandleSmallML21Scatter1<Mode>(m, lda, rBeg, rEnd, panel, curX, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi)) {
+         return;
+     }
+-    alignas(64) double tmp[128];
+-    int r0 = rBeg;
+-    // Pure-register 128-row x 4-col AVX-512 kernel (16 ZMM accumulators + 4 broadcasts = 20 of 32 ZMM regs):
+-    // Zero L1 store spills inside the column loop, 1 KB sequential stream per column (2x fewer TLB lookups than 64-row).
+-    for (; r0 + 128 <= rEnd; r0 += 128) {
+-        __m512d a0  = _mm512_setzero_pd(), a1  = _mm512_setzero_pd();
+-        __m512d a2  = _mm512_setzero_pd(), a3  = _mm512_setzero_pd();
+-        __m512d a4  = _mm512_setzero_pd(), a5  = _mm512_setzero_pd();
+-        __m512d a6  = _mm512_setzero_pd(), a7  = _mm512_setzero_pd();
+-        __m512d a8  = _mm512_setzero_pd(), a9  = _mm512_setzero_pd();
+-        __m512d a10 = _mm512_setzero_pd(), a11 = _mm512_setzero_pd();
+-        __m512d a12 = _mm512_setzero_pd(), a13 = _mm512_setzero_pd();
+-        __m512d a14 = _mm512_setzero_pd(), a15 = _mm512_setzero_pd();
+-
+-        int col = 0;
+-        for (; col + 4 <= m; col += 4) {
+-            const double x0 = curX[col + 0], x1 = curX[col + 1];
+-            const double x2 = curX[col + 2], x3 = curX[col + 3];
+-            if (x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0) continue;
+-            __m512d vx0 = _mm512_set1_pd(x0), vx1 = _mm512_set1_pd(x1);
+-            __m512d vx2 = _mm512_set1_pd(x2), vx3 = _mm512_set1_pd(x3);
+-            const double* p0 = panel + (size_t)col * lda + r0;
+-            const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
+-
+-            a0  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +   0), vx0, a0);
+-            a1  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +   8), vx0, a1);
+-            a2  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  16), vx0, a2);
+-            a3  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  24), vx0, a3);
+-            a4  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  32), vx0, a4);
+-            a5  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  40), vx0, a5);
+-            a6  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  48), vx0, a6);
+-            a7  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  56), vx0, a7);
+-            a8  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  64), vx0, a8);
+-            a9  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  72), vx0, a9);
+-            a10 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  80), vx0, a10);
+-            a11 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  88), vx0, a11);
+-            a12 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  96), vx0, a12);
+-            a13 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + 104), vx0, a13);
+-            a14 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + 112), vx0, a14);
+-            a15 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + 120), vx0, a15);
+-
+-            a0  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +   0), vx1, a0);
+-            a1  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +   8), vx1, a1);
+-            a2  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  16), vx1, a2);
+-            a3  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  24), vx1, a3);
+-            a4  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  32), vx1, a4);
+-            a5  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  40), vx1, a5);
+-            a6  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  48), vx1, a6);
+-            a7  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  56), vx1, a7);
+-            a8  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  64), vx1, a8);
+-            a9  = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  72), vx1, a9);
+-            a10 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  80), vx1, a10);
+-            a11 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  88), vx1, a11);
+-            a12 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 +  96), vx1, a12);
+-            a13 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + 104), vx1, a13);
+-            a14 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + 112), vx1, a14);
+-            a15 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + 120), vx1, a15);
+-
+-            a0  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +   0), vx2, a0);
+-            a1  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +   8), vx2, a1);
+-            a2  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  16), vx2, a2);
+-            a3  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  24), vx2, a3);
+-            a4  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  32), vx2, a4);
+-            a5  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  40), vx2, a5);
+-            a6  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  48), vx2, a6);
+-            a7  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  56), vx2, a7);
+-            a8  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  64), vx2, a8);
+-            a9  = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  72), vx2, a9);
+-            a10 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  80), vx2, a10);
+-            a11 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  88), vx2, a11);
+-            a12 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 +  96), vx2, a12);
+-            a13 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + 104), vx2, a13);
+-            a14 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + 112), vx2, a14);
+-            a15 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + 120), vx2, a15);
+-
+-            a0  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +   0), vx3, a0);
+-            a1  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +   8), vx3, a1);
+-            a2  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  16), vx3, a2);
+-            a3  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  24), vx3, a3);
+-            a4  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  32), vx3, a4);
+-            a5  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  40), vx3, a5);
+-            a6  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  48), vx3, a6);
+-            a7  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  56), vx3, a7);
+-            a8  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  64), vx3, a8);
+-            a9  = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  72), vx3, a9);
+-            a10 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  80), vx3, a10);
+-            a11 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  88), vx3, a11);
+-            a12 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 +  96), vx3, a12);
+-            a13 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + 104), vx3, a13);
+-            a14 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + 112), vx3, a14);
+-            a15 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + 120), vx3, a15);
++    if (m >= 16 && (rEnd - rBeg) >= 128) {
++        alignas(64) double acc[1024];
++        for (int r0 = rBeg; r0 < rEnd; r0 += 1024) {
++            const int len = std::min(1024, rEnd - r0);
++            if (L21GemvTileColOuter1(m, lda, r0, len, panel, curX, acc)) {
++                ScatterTmpChunk1<Mode>(r0, len, acc, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
++            }
+         }
+-        for (; col < m; ++col) {
+-            const double x0 = curX[col];
+-            if (x0 == 0.0) continue;
+-            __m512d vx0 = _mm512_set1_pd(x0);
+-            const double* p0 = panel + (size_t)col * lda + r0;
+-            a0  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +   0), vx0, a0);
+-            a1  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +   8), vx0, a1);
+-            a2  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  16), vx0, a2);
+-            a3  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  24), vx0, a3);
+-            a4  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  32), vx0, a4);
+-            a5  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  40), vx0, a5);
+-            a6  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  48), vx0, a6);
+-            a7  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  56), vx0, a7);
+-            a8  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  64), vx0, a8);
+-            a9  = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  72), vx0, a9);
+-            a10 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  80), vx0, a10);
+-            a11 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  88), vx0, a11);
+-            a12 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 +  96), vx0, a12);
+-            a13 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + 104), vx0, a13);
+-            a14 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + 112), vx0, a14);
+-            a15 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + 120), vx0, a15);
+-        }
+-        _mm512_store_pd(tmp +   0, a0);  _mm512_store_pd(tmp +   8, a1);
+-        _mm512_store_pd(tmp +  16, a2);  _mm512_store_pd(tmp +  24, a3);
+-        _mm512_store_pd(tmp +  32, a4);  _mm512_store_pd(tmp +  40, a5);
+-        _mm512_store_pd(tmp +  48, a6);  _mm512_store_pd(tmp +  56, a7);
+-        _mm512_store_pd(tmp +  64, a8);  _mm512_store_pd(tmp +  72, a9);
+-        _mm512_store_pd(tmp +  80, a10); _mm512_store_pd(tmp +  88, a11);
+-        _mm512_store_pd(tmp +  96, a12); _mm512_store_pd(tmp + 104, a13);
+-        _mm512_store_pd(tmp + 112, a14); _mm512_store_pd(tmp + 120, a15);
+-        ScatterTmpChunk1<Mode>(r0, 128, tmp, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
++        return;
+     }
++    alignas(64) double tmp[64];
++    int r0 = rBeg;
+     for (; r0 + 64 <= rEnd; r0 += 64) {
+         __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd();
+         __m512d a2 = _mm512_setzero_pd(), a3 = _mm512_setzero_pd();
+@@ -1744,6 +2139,15 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
+         for (; k < cnt; ++k) outBuf[k] = c0[k] * x0;
+         return;
+     }
++    if (m >= 16 && cnt >= 128) {
++        for (int r0 = m; r0 < lda; r0 += 1024) {
++            const int len = std::min(1024, lda - r0);
++            if (!L21GemvTileColOuter1(m, lda, r0, len, panel, curX, outBuf + (r0 - m))) {
++                std::fill_n(outBuf + (r0 - m), (size_t)len, 0.0);
++            }
++        }
++        return;
++    }
+     int r0 = m;
+     for (; r0 + 64 <= lda; r0 += 64) {
+         __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd();
+@@ -1831,52 +2235,55 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
+ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
+                                 const double* __restrict panel, const int32_t* __restrict rowIds,
+                                 const double* __restrict x, double* __restrict uBuf, double* __restrict wOut) noexcept {
+-    const int cnt = rEnd - rBeg;
+-    if (cnt <= 0) {
+-        std::fill_n(wOut, (size_t)m, 0.0);
++    if (HandleSmallL21TransGather1(m, lda, rBeg, rEnd, 8, panel, rowIds, x, wOut)) {
+         return;
+     }
+-    if (m == 1) {
+-        const double* c0 = panel + rBeg;
+-        double s0 = 0.0;
+-        for (int k = 0; k < cnt; ++k) s0 += c0[k] * x[rowIds[rBeg + k]];
+-        wOut[0] = s0;
+-        return;
+-    }
+-    if (m == 2) {
+-        const double* c0 = panel + rBeg;
+-        const double* c1 = panel + lda + rBeg;
+-        double s0 = 0.0, s1 = 0.0;
+-        for (int k = 0; k < cnt; ++k) {
+-            const double xv = x[rowIds[rBeg + k]];
+-            s0 += c0[k] * xv; s1 += c1[k] * xv;
++    const int cnt = rEnd - rBeg;
++    constexpr int kBlock = 2048;
++    const int step = (cnt <= kBlock || m <= 16) ? cnt : kBlock;
++    for (int k0 = 0; k0 < cnt; k0 += step) {
++        const int len = std::min(step, cnt - k0);
++        const bool accumulate = (k0 > 0);
++        const int32_t* __restrict rPtr = rowIds + rBeg + k0;
++        // Vector-store 64-byte gather into uBuf[0..len-1]: eliminates Store-To-Load Forwarding (STLF) stalls!
++        int gk = 0;
++        for (; gk + 8 <= len; gk += 8) {
++            if (gk + 24 < len) {
++                PrefetchReadT0(&x[rPtr[gk + 24]]);
++                PrefetchReadT0(&x[rPtr[gk + 25]]);
++                PrefetchReadT0(&x[rPtr[gk + 26]]);
++                PrefetchReadT0(&x[rPtr[gk + 27]]);
++                PrefetchReadT0(&x[rPtr[gk + 28]]);
++                PrefetchReadT0(&x[rPtr[gk + 29]]);
++                PrefetchReadT0(&x[rPtr[gk + 30]]);
++                PrefetchReadT0(&x[rPtr[gk + 31]]);
++            }
++            __m512d vg = _mm512_set_pd(
++                x[rPtr[gk + 7]], x[rPtr[gk + 6]], x[rPtr[gk + 5]], x[rPtr[gk + 4]],
++                x[rPtr[gk + 3]], x[rPtr[gk + 2]], x[rPtr[gk + 1]], x[rPtr[gk + 0]]);
++            _mm512_store_pd(uBuf + gk, vg);
+         }
+-        wOut[0] = s0; wOut[1] = s1;
+-        return;
+-    }
+-    for (int k = 0; k < cnt; ++k) {
+-        if (k + 20 < cnt) PrefetchReadT0(&x[rowIds[rBeg + k + 20]]);
+-        uBuf[k] = x[rowIds[rBeg + k]];
+-    }
+-    auto runSlice = [&](int k0, int kEnd, bool accumulate) noexcept {
++        if (gk < len) {
++            const int rem = len - gk;
++            __mmask8 mask = (__mmask8)((1u << rem) - 1u);
++            double tail[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++            for (int t = 0; t < rem; ++t) tail[t] = x[rPtr[gk + t]];
++            _mm512_mask_storeu_pd(uBuf + gk, mask, _mm512_loadu_pd(tail));
++        }
++
+         int col = 0;
+         for (; col + 8 <= m; col += 8) {
+-            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg;
+-            const double* c1 = panel + (size_t)(col + 1) * lda + rBeg;
+-            const double* c2 = panel + (size_t)(col + 2) * lda + rBeg;
+-            const double* c3 = panel + (size_t)(col + 3) * lda + rBeg;
+-            const double* c4 = panel + (size_t)(col + 4) * lda + rBeg;
+-            const double* c5 = panel + (size_t)(col + 5) * lda + rBeg;
+-            const double* c6 = panel + (size_t)(col + 6) * lda + rBeg;
+-            const double* c7 = panel + (size_t)(col + 7) * lda + rBeg;
++            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg + k0;
++            const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
++            const double* c4 = c3 + lda, *c5 = c4 + lda, *c6 = c5 + lda, *c7 = c6 + lda;
+ 
+             __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
+             __m512d s2 = _mm512_setzero_pd(), s3 = _mm512_setzero_pd();
+             __m512d s4 = _mm512_setzero_pd(), s5 = _mm512_setzero_pd();
+             __m512d s6 = _mm512_setzero_pd(), s7 = _mm512_setzero_pd();
+ 
+-            int k = k0;
+-            for (; k + 8 <= kEnd; k += 8) {
++            int k = 0;
++            for (; k + 8 <= len; k += 8) {
+                 __m512d vu = _mm512_load_pd(uBuf + k);
+                 s0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0 + k), vu, s0);
+                 s1 = _mm512_fmadd_pd(_mm512_loadu_pd(c1 + k), vu, s1);
+@@ -1887,8 +2294,8 @@ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
+                 s6 = _mm512_fmadd_pd(_mm512_loadu_pd(c6 + k), vu, s6);
+                 s7 = _mm512_fmadd_pd(_mm512_loadu_pd(c7 + k), vu, s7);
+             }
+-            if (k < kEnd) {
+-                __mmask8 mask = (__mmask8)((1u << (kEnd - k)) - 1u);
++            if (k < len) {
++                __mmask8 mask = (__mmask8)((1u << (len - k)) - 1u);
+                 __m512d vu = _mm512_maskz_load_pd(mask, uBuf + k);
+                 s0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c0 + k), vu, s0);
+                 s1 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c1 + k), vu, s1);
+@@ -1899,64 +2306,51 @@ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
+                 s6 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c6 + k), vu, s6);
+                 s7 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c7 + k), vu, s7);
+             }
++            __m256d h0 = Hsum4x512(s0, s1, s2, s3);
++            __m256d h1 = Hsum4x512(s4, s5, s6, s7);
+             if (!accumulate) {
+-                wOut[col + 0] = _mm512_reduce_add_pd(s0); wOut[col + 1] = _mm512_reduce_add_pd(s1);
+-                wOut[col + 2] = _mm512_reduce_add_pd(s2); wOut[col + 3] = _mm512_reduce_add_pd(s3);
+-                wOut[col + 4] = _mm512_reduce_add_pd(s4); wOut[col + 5] = _mm512_reduce_add_pd(s5);
+-                wOut[col + 6] = _mm512_reduce_add_pd(s6); wOut[col + 7] = _mm512_reduce_add_pd(s7);
++                _mm256_storeu_pd(wOut + col + 0, h0);
++                _mm256_storeu_pd(wOut + col + 4, h1);
+             } else {
+-                wOut[col + 0] += _mm512_reduce_add_pd(s0); wOut[col + 1] += _mm512_reduce_add_pd(s1);
+-                wOut[col + 2] += _mm512_reduce_add_pd(s2); wOut[col + 3] += _mm512_reduce_add_pd(s3);
+-                wOut[col + 4] += _mm512_reduce_add_pd(s4); wOut[col + 5] += _mm512_reduce_add_pd(s5);
+-                wOut[col + 6] += _mm512_reduce_add_pd(s6); wOut[col + 7] += _mm512_reduce_add_pd(s7);
++                _mm256_storeu_pd(wOut + col + 0, _mm256_add_pd(_mm256_loadu_pd(wOut + col + 0), h0));
++                _mm256_storeu_pd(wOut + col + 4, _mm256_add_pd(_mm256_loadu_pd(wOut + col + 4), h1));
+             }
+         }
+         for (; col + 4 <= m; col += 4) {
+-            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg;
++            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg + k0;
+             const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
+             __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
+             __m512d s2 = _mm512_setzero_pd(), s3 = _mm512_setzero_pd();
+-            int k = k0;
+-            for (; k + 8 <= kEnd; k += 8) {
++            int k = 0;
++            for (; k + 8 <= len; k += 8) {
+                 __m512d vu = _mm512_load_pd(uBuf + k);
+                 s0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0 + k), vu, s0);
+                 s1 = _mm512_fmadd_pd(_mm512_loadu_pd(c1 + k), vu, s1);
+                 s2 = _mm512_fmadd_pd(_mm512_loadu_pd(c2 + k), vu, s2);
+                 s3 = _mm512_fmadd_pd(_mm512_loadu_pd(c3 + k), vu, s3);
+             }
+-            if (k < kEnd) {
+-                __mmask8 mask = (__mmask8)((1u << (kEnd - k)) - 1u);
++            if (k < len) {
++                __mmask8 mask = (__mmask8)((1u << (len - k)) - 1u);
+                 __m512d vu = _mm512_maskz_load_pd(mask, uBuf + k);
+                 s0 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c0 + k), vu, s0);
+                 s1 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c1 + k), vu, s1);
+                 s2 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c2 + k), vu, s2);
+                 s3 = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, c3 + k), vu, s3);
+             }
+-            if (!accumulate) {
+-                wOut[col + 0] = _mm512_reduce_add_pd(s0); wOut[col + 1] = _mm512_reduce_add_pd(s1);
+-                wOut[col + 2] = _mm512_reduce_add_pd(s2); wOut[col + 3] = _mm512_reduce_add_pd(s3);
+-            } else {
+-                wOut[col + 0] += _mm512_reduce_add_pd(s0); wOut[col + 1] += _mm512_reduce_add_pd(s1);
+-                wOut[col + 2] += _mm512_reduce_add_pd(s2); wOut[col + 3] += _mm512_reduce_add_pd(s3);
+-            }
++            __m256d h0 = Hsum4x512(s0, s1, s2, s3);
++            if (!accumulate) _mm256_storeu_pd(wOut + col, h0);
++            else _mm256_storeu_pd(wOut + col, _mm256_add_pd(_mm256_loadu_pd(wOut + col), h0));
+         }
+         for (; col < m; ++col) {
+-            const double* c0 = panel + (size_t)col * lda + rBeg;
++            const double* c0 = panel + (size_t)col * lda + rBeg + k0;
+             __m512d s0 = _mm512_setzero_pd();
+-            int k = k0;
+-            for (; k + 8 <= kEnd; k += 8) s0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0 + k), _mm512_load_pd(uBuf + k), s0);
++            int k = 0;
++            for (; k + 8 <= len; k += 8) s0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0 + k), _mm512_load_pd(uBuf + k), s0);
+             double d0 = _mm512_reduce_add_pd(s0);
+-            for (; k < kEnd; ++k) d0 += c0[k] * uBuf[k];
++            for (; k < len; ++k) d0 += c0[k] * uBuf[k];
+             if (!accumulate) wOut[col] = d0;
+             else wOut[col] += d0;
+         }
+-    };
+-    if (cnt <= 2048 || m <= 16) {
+-        runSlice(0, cnt, false);
+-    } else {
+-        for (int k0 = 0; k0 < cnt; k0 += 2048) {
+-            runSlice(k0, std::min(k0 + 2048, cnt), k0 > 0);
+-        }
+     }
+ }
+ 
+@@ -2488,6 +2882,116 @@ inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda,
+     }
+ }
+ 
++// Column-outer L1-tiled ARM64 NEON GEMV (8 KB tile, col += 8, k += 4 = 2xV):
++// 64x fewer TLB misses than 16-row kernel on large-lda dense panels; 10/32 V regs, zero spills.
++inline bool L21GemvTileColOuter1(int m, int lda, int r0, int len,
++                                 const double* __restrict panel, const double* __restrict curX,
++                                 double* __restrict acc) noexcept {
++    bool inited = false;
++    int col = 0;
++    for (; col + 8 <= m; col += 8) {
++        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
++        const double x4 = curX[col + 4], x5 = curX[col + 5], x6 = curX[col + 6], x7 = curX[col + 7];
++        if (x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0 &&
++            x4 == 0.0 && x5 == 0.0 && x6 == 0.0 && x7 == 0.0) continue;
++        float64x2_t vx0 = vdupq_n_f64(x0), vx1 = vdupq_n_f64(x1);
++        float64x2_t vx2 = vdupq_n_f64(x2), vx3 = vdupq_n_f64(x3);
++        float64x2_t vx4 = vdupq_n_f64(x4), vx5 = vdupq_n_f64(x5);
++        float64x2_t vx6 = vdupq_n_f64(x6), vx7 = vdupq_n_f64(x7);
++        const double* p0 = panel + (size_t)col * lda + r0;
++        const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
++        const double* p4 = p3 + lda, *p5 = p4 + lda, *p6 = p5 + lda, *p7 = p6 + lda;
++        int k = 0;
++        if (!inited) {
++            for (; k + 4 <= len; k += 4) {
++                float64x2_t a0 = vmulq_f64(vld1q_f64(p0 + k), vx0);
++                float64x2_t a1 = vmulq_f64(vld1q_f64(p0 + k + 2), vx0);
++                a0 = vfmaq_f64(a0, vld1q_f64(p1 + k), vx1); a1 = vfmaq_f64(a1, vld1q_f64(p1 + k + 2), vx1);
++                a0 = vfmaq_f64(a0, vld1q_f64(p2 + k), vx2); a1 = vfmaq_f64(a1, vld1q_f64(p2 + k + 2), vx2);
++                a0 = vfmaq_f64(a0, vld1q_f64(p3 + k), vx3); a1 = vfmaq_f64(a1, vld1q_f64(p3 + k + 2), vx3);
++                a0 = vfmaq_f64(a0, vld1q_f64(p4 + k), vx4); a1 = vfmaq_f64(a1, vld1q_f64(p4 + k + 2), vx4);
++                a0 = vfmaq_f64(a0, vld1q_f64(p5 + k), vx5); a1 = vfmaq_f64(a1, vld1q_f64(p5 + k + 2), vx5);
++                a0 = vfmaq_f64(a0, vld1q_f64(p6 + k), vx6); a1 = vfmaq_f64(a1, vld1q_f64(p6 + k + 2), vx6);
++                a0 = vfmaq_f64(a0, vld1q_f64(p7 + k), vx7); a1 = vfmaq_f64(a1, vld1q_f64(p7 + k + 2), vx7);
++                vst1q_f64(acc + k, a0);
++                vst1q_f64(acc + k + 2, a1);
++            }
++            for (; k < len; ++k) {
++                acc[k] = p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3 +
++                         p4[k] * x4 + p5[k] * x5 + p6[k] * x6 + p7[k] * x7;
++            }
++            inited = true;
++        } else {
++            for (; k + 4 <= len; k += 4) {
++                float64x2_t a0 = vld1q_f64(acc + k);
++                float64x2_t a1 = vld1q_f64(acc + k + 2);
++                a0 = vfmaq_f64(a0, vld1q_f64(p0 + k), vx0); a1 = vfmaq_f64(a1, vld1q_f64(p0 + k + 2), vx0);
++                a0 = vfmaq_f64(a0, vld1q_f64(p1 + k), vx1); a1 = vfmaq_f64(a1, vld1q_f64(p1 + k + 2), vx1);
++                a0 = vfmaq_f64(a0, vld1q_f64(p2 + k), vx2); a1 = vfmaq_f64(a1, vld1q_f64(p2 + k + 2), vx2);
++                a0 = vfmaq_f64(a0, vld1q_f64(p3 + k), vx3); a1 = vfmaq_f64(a1, vld1q_f64(p3 + k + 2), vx3);
++                a0 = vfmaq_f64(a0, vld1q_f64(p4 + k), vx4); a1 = vfmaq_f64(a1, vld1q_f64(p4 + k + 2), vx4);
++                a0 = vfmaq_f64(a0, vld1q_f64(p5 + k), vx5); a1 = vfmaq_f64(a1, vld1q_f64(p5 + k + 2), vx5);
++                a0 = vfmaq_f64(a0, vld1q_f64(p6 + k), vx6); a1 = vfmaq_f64(a1, vld1q_f64(p6 + k + 2), vx6);
++                a0 = vfmaq_f64(a0, vld1q_f64(p7 + k), vx7); a1 = vfmaq_f64(a1, vld1q_f64(p7 + k + 2), vx7);
++                vst1q_f64(acc + k, a0);
++                vst1q_f64(acc + k + 2, a1);
++            }
++            for (; k < len; ++k) {
++                acc[k] += p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3 +
++                          p4[k] * x4 + p5[k] * x5 + p6[k] * x6 + p7[k] * x7;
++            }
++        }
++    }
++    if (col + 4 <= m) {
++        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
++        if (x0 != 0.0 || x1 != 0.0 || x2 != 0.0 || x3 != 0.0) {
++            float64x2_t vx0 = vdupq_n_f64(x0), vx1 = vdupq_n_f64(x1);
++            float64x2_t vx2 = vdupq_n_f64(x2), vx3 = vdupq_n_f64(x3);
++            const double* p0 = panel + (size_t)col * lda + r0;
++            const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
++            int k = 0;
++            if (!inited) {
++                for (; k + 2 <= len; k += 2) {
++                    float64x2_t a0 = vmulq_f64(vld1q_f64(p0 + k), vx0);
++                    a0 = vfmaq_f64(a0, vld1q_f64(p1 + k), vx1);
++                    a0 = vfmaq_f64(a0, vld1q_f64(p2 + k), vx2);
++                    a0 = vfmaq_f64(a0, vld1q_f64(p3 + k), vx3);
++                    vst1q_f64(acc + k, a0);
++                }
++                for (; k < len; ++k) acc[k] = p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3;
++                inited = true;
++            } else {
++                for (; k + 2 <= len; k += 2) {
++                    float64x2_t a0 = vld1q_f64(acc + k);
++                    a0 = vfmaq_f64(a0, vld1q_f64(p0 + k), vx0);
++                    a0 = vfmaq_f64(a0, vld1q_f64(p1 + k), vx1);
++                    a0 = vfmaq_f64(a0, vld1q_f64(p2 + k), vx2);
++                    a0 = vfmaq_f64(a0, vld1q_f64(p3 + k), vx3);
++                    vst1q_f64(acc + k, a0);
++                }
++                for (; k < len; ++k) acc[k] += p0[k] * x0 + p1[k] * x1 + p2[k] * x2 + p3[k] * x3;
++            }
++        }
++        col += 4;
++    }
++    for (; col < m; ++col) {
++        const double x0 = curX[col];
++        if (x0 == 0.0) continue;
++        float64x2_t vx0 = vdupq_n_f64(x0);
++        const double* p0 = panel + (size_t)col * lda + r0;
++        int k = 0;
++        if (!inited) {
++            for (; k + 2 <= len; k += 2) vst1q_f64(acc + k, vmulq_f64(vld1q_f64(p0 + k), vx0));
++            if (k < len) acc[k] = p0[k] * x0;
++            inited = true;
++        } else {
++            for (; k + 2 <= len; k += 2) vst1q_f64(acc + k, vfmaq_f64(vld1q_f64(acc + k), vld1q_f64(p0 + k), vx0));
++            if (k < len) acc[k] += p0[k] * x0;
++        }
++    }
++    return inited;
++}
++
+ template <int Mode>
+ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
+                      const double* __restrict panel, const double* __restrict curX,
+@@ -2498,6 +3002,16 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
+     if (HandleSmallML21Scatter1<Mode>(m, lda, rBeg, rEnd, panel, curX, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi)) {
+         return;
+     }
++    if (m >= 16 && (rEnd - rBeg) >= 128) {
++        alignas(64) double acc[1024];
++        for (int r0 = rBeg; r0 < rEnd; r0 += 1024) {
++            const int len = std::min(1024, rEnd - r0);
++            if (L21GemvTileColOuter1(m, lda, r0, len, panel, curX, acc)) {
++                ScatterTmpChunk1<Mode>(r0, len, acc, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
++            }
++        }
++        return;
++    }
+     alignas(64) double tmp[16];
+     int r0 = rBeg;
+     // 16-row x 4-column register-blocked ARM64 NEON kernel (8 accum + 4 bcast = 12 of 32 v-regs)
+@@ -2564,6 +3078,15 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
+                           const double* __restrict curX, double* __restrict outBuf) noexcept {
+     const int cnt = lda - m;
+     if (cnt <= 0) return;
++    if (m >= 16 && cnt >= 128) {
++        for (int r0 = m; r0 < lda; r0 += 1024) {
++            const int len = std::min(1024, lda - r0);
++            if (!L21GemvTileColOuter1(m, lda, r0, len, panel, curX, outBuf + (r0 - m))) {
++                std::fill_n(outBuf + (r0 - m), (size_t)len, 0.0);
++            }
++        }
++        return;
++    }
+     int r0 = m;
+     for (; r0 + 16 <= lda; r0 += 16) {
+         float64x2_t a0 = vdupq_n_f64(0.0), a1 = vdupq_n_f64(0.0);
+@@ -2620,55 +3143,84 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
+ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
+                                 const double* __restrict panel, const int32_t* __restrict rowIds,
+                                 const double* __restrict x, double* __restrict uBuf, double* __restrict wOut) noexcept {
+-    const int cnt = rEnd - rBeg;
+-    if (cnt <= 0) {
+-        std::fill_n(wOut, (size_t)m, 0.0);
+-        return;
+-    }
+-    if (m == 1) {
+-        const double* c0 = panel + rBeg;
+-        double s0 = 0.0;
+-        for (int k = 0; k < cnt; ++k) s0 += c0[k] * x[rowIds[rBeg + k]];
+-        wOut[0] = s0;
++    if (HandleSmallL21TransGather1(m, lda, rBeg, rEnd, 4, panel, rowIds, x, wOut)) {
+         return;
+     }
+-    for (int k = 0; k < cnt; ++k) {
+-        if (k + 20 < cnt) PrefetchReadT0(&x[rowIds[rBeg + k + 20]]);
+-        uBuf[k] = x[rowIds[rBeg + k]];
+-    }
+-    int col = 0;
+-    for (; col + 8 <= m; col += 8) {
+-        const double* c0 = panel + (size_t)(col + 0) * lda + rBeg;
+-        const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
+-        const double* c4 = c3 + lda, *c5 = c4 + lda, *c6 = c5 + lda, *c7 = c6 + lda;
+-        float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0), s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
+-        float64x2_t s4 = vdupq_n_f64(0.0), s5 = vdupq_n_f64(0.0), s6 = vdupq_n_f64(0.0), s7 = vdupq_n_f64(0.0);
+-        int k = 0;
+-        for (; k + 2 <= cnt; k += 2) {
+-            float64x2_t vu = vld1q_f64(uBuf + k);
+-            s0 = vfmaq_f64(s0, vld1q_f64(c0 + k), vu); s1 = vfmaq_f64(s1, vld1q_f64(c1 + k), vu);
+-            s2 = vfmaq_f64(s2, vld1q_f64(c2 + k), vu); s3 = vfmaq_f64(s3, vld1q_f64(c3 + k), vu);
+-            s4 = vfmaq_f64(s4, vld1q_f64(c4 + k), vu); s5 = vfmaq_f64(s5, vld1q_f64(c5 + k), vu);
+-            s6 = vfmaq_f64(s6, vld1q_f64(c6 + k), vu); s7 = vfmaq_f64(s7, vld1q_f64(c7 + k), vu);
+-        }
+-        double d0 = vaddvq_f64(s0), d1 = vaddvq_f64(s1), d2 = vaddvq_f64(s2), d3 = vaddvq_f64(s3);
+-        double d4 = vaddvq_f64(s4), d5 = vaddvq_f64(s5), d6 = vaddvq_f64(s6), d7 = vaddvq_f64(s7);
+-        if (k < cnt) {
+-            const double uk = uBuf[k];
+-            d0 += c0[k] * uk; d1 += c1[k] * uk; d2 += c2[k] * uk; d3 += c3[k] * uk;
+-            d4 += c4[k] * uk; d5 += c5[k] * uk; d6 += c6[k] * uk; d7 += c7[k] * uk;
++    const int cnt = rEnd - rBeg;
++    constexpr int kBlock = 2048;
++    const int step = (cnt <= kBlock || m <= 16) ? cnt : kBlock;
++    for (int k0 = 0; k0 < cnt; k0 += step) {
++        const int len = std::min(step, cnt - k0);
++        const bool accumulate = (k0 > 0);
++        const int32_t* __restrict rPtr = rowIds + rBeg + k0;
++        int gk = 0;
++        for (; gk + 2 <= len; gk += 2) {
++            if (gk + 20 < len) {
++                PrefetchReadT0(&x[rPtr[gk + 20]]);
++                PrefetchReadT0(&x[rPtr[gk + 21]]);
++            }
++            float64x2_t vg = vsetq_lane_f64(x[rPtr[gk + 1]], vdupq_n_f64(x[rPtr[gk + 0]]), 1);
++            vst1q_f64(uBuf + gk, vg);
++        }
++        if (gk < len) uBuf[gk] = x[rPtr[gk]];
++
++        int col = 0;
++        for (; col + 8 <= m; col += 8) {
++            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg + k0;
++            const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
++            const double* c4 = c3 + lda, *c5 = c4 + lda, *c6 = c5 + lda, *c7 = c6 + lda;
++            float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0), s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
++            float64x2_t s4 = vdupq_n_f64(0.0), s5 = vdupq_n_f64(0.0), s6 = vdupq_n_f64(0.0), s7 = vdupq_n_f64(0.0);
++            int k = 0;
++            for (; k + 4 <= len; k += 4) {
++                float64x2_t vu0 = vld1q_f64(uBuf + k);
++                float64x2_t vu1 = vld1q_f64(uBuf + k + 2);
++                s0 = vfmaq_f64(s0, vld1q_f64(c0 + k), vu0); s1 = vfmaq_f64(s1, vld1q_f64(c1 + k), vu0);
++                s2 = vfmaq_f64(s2, vld1q_f64(c2 + k), vu0); s3 = vfmaq_f64(s3, vld1q_f64(c3 + k), vu0);
++                s4 = vfmaq_f64(s4, vld1q_f64(c4 + k), vu0); s5 = vfmaq_f64(s5, vld1q_f64(c5 + k), vu0);
++                s6 = vfmaq_f64(s6, vld1q_f64(c6 + k), vu0); s7 = vfmaq_f64(s7, vld1q_f64(c7 + k), vu0);
++
++                s0 = vfmaq_f64(s0, vld1q_f64(c0 + k + 2), vu1); s1 = vfmaq_f64(s1, vld1q_f64(c1 + k + 2), vu1);
++                s2 = vfmaq_f64(s2, vld1q_f64(c2 + k + 2), vu1); s3 = vfmaq_f64(s3, vld1q_f64(c3 + k + 2), vu1);
++                s4 = vfmaq_f64(s4, vld1q_f64(c4 + k + 2), vu1); s5 = vfmaq_f64(s5, vld1q_f64(c5 + k + 2), vu1);
++                s6 = vfmaq_f64(s6, vld1q_f64(c6 + k + 2), vu1); s7 = vfmaq_f64(s7, vld1q_f64(c7 + k + 2), vu1);
++            }
++            for (; k + 2 <= len; k += 2) {
++                float64x2_t vu = vld1q_f64(uBuf + k);
++                s0 = vfmaq_f64(s0, vld1q_f64(c0 + k), vu); s1 = vfmaq_f64(s1, vld1q_f64(c1 + k), vu);
++                s2 = vfmaq_f64(s2, vld1q_f64(c2 + k), vu); s3 = vfmaq_f64(s3, vld1q_f64(c3 + k), vu);
++                s4 = vfmaq_f64(s4, vld1q_f64(c4 + k), vu); s5 = vfmaq_f64(s5, vld1q_f64(c5 + k), vu);
++                s6 = vfmaq_f64(s6, vld1q_f64(c6 + k), vu); s7 = vfmaq_f64(s7, vld1q_f64(c7 + k), vu);
++            }
++            float64x2_t p01 = vpaddq_f64(s0, s1), p23 = vpaddq_f64(s2, s3);
++            float64x2_t p45 = vpaddq_f64(s4, s5), p67 = vpaddq_f64(s6, s7);
++            if (k < len) {
++                const double uk = uBuf[k];
++                p01 = vfmaq_n_f64(p01, vsetq_lane_f64(c1[k], vdupq_n_f64(c0[k]), 1), uk);
++                p23 = vfmaq_n_f64(p23, vsetq_lane_f64(c3[k], vdupq_n_f64(c2[k]), 1), uk);
++                p45 = vfmaq_n_f64(p45, vsetq_lane_f64(c5[k], vdupq_n_f64(c4[k]), 1), uk);
++                p67 = vfmaq_n_f64(p67, vsetq_lane_f64(c7[k], vdupq_n_f64(c6[k]), 1), uk);
++            }
++            if (!accumulate) {
++                vst1q_f64(wOut + col + 0, p01); vst1q_f64(wOut + col + 2, p23);
++                vst1q_f64(wOut + col + 4, p45); vst1q_f64(wOut + col + 6, p67);
++            } else {
++                vst1q_f64(wOut + col + 0, vaddq_f64(vld1q_f64(wOut + col + 0), p01));
++                vst1q_f64(wOut + col + 2, vaddq_f64(vld1q_f64(wOut + col + 2), p23));
++                vst1q_f64(wOut + col + 4, vaddq_f64(vld1q_f64(wOut + col + 4), p45));
++                vst1q_f64(wOut + col + 6, vaddq_f64(vld1q_f64(wOut + col + 6), p67));
++            }
++        }
++        for (; col < m; ++col) {
++            const double* c0 = panel + (size_t)col * lda + rBeg + k0;
++            float64x2_t s0 = vdupq_n_f64(0.0);
++            int k = 0;
++            for (; k + 2 <= len; k += 2) s0 = vfmaq_f64(s0, vld1q_f64(c0 + k), vld1q_f64(uBuf + k));
++            double d0 = vaddvq_f64(s0);
++            if (k < len) d0 += c0[k] * uBuf[k];
++            if (!accumulate) wOut[col] = d0;
++            else wOut[col] += d0;
+         }
+-        wOut[col + 0] = d0; wOut[col + 1] = d1; wOut[col + 2] = d2; wOut[col + 3] = d3;
+-        wOut[col + 4] = d4; wOut[col + 5] = d5; wOut[col + 6] = d6; wOut[col + 7] = d7;
+-    }
+-    for (; col < m; ++col) {
+-        const double* c0 = panel + (size_t)col * lda + rBeg;
+-        float64x2_t s0 = vdupq_n_f64(0.0);
+-        int k = 0;
+-        for (; k + 2 <= cnt; k += 2) s0 = vfmaq_f64(s0, vld1q_f64(c0 + k), vld1q_f64(uBuf + k));
+-        double d0 = vaddvq_f64(s0);
+-        if (k < cnt) d0 += c0[k] * uBuf[k];
+-        wOut[col] = d0;
+     }
+ }
+ 
+@@ -3021,6 +3573,7 @@ inline int GetSveDoubleLanes() noexcept {
+ 
+ inline void UnitLowerTrsv1(int m, const double* __restrict panel, int lda, double* __restrict w) noexcept {
+     const int vl = (int)svcntd();
++    const int vl2 = 2 * vl;
+     const svbool_t ptrue = svptrue_b64();
+     int col = 0;
+     for (; col + 4 <= m; col += 4) {
+@@ -3039,13 +3592,28 @@ inline void UnitLowerTrsv1(int m, const double* __restrict panel, int lda, doubl
+         svfloat64_t vw2 = svdup_n_f64(w2), vw3 = svdup_n_f64(w3);
+ 
+         int row = col + 4;
+-        for (; row + vl <= m; row += vl) {
++        for (; row + vl2 <= m; row += vl2) {
++            svfloat64_t va = svld1_f64(ptrue, w + row);
++            svfloat64_t vb = svld1_f64(ptrue, w + row + vl);
++            va = svmls_f64_x(ptrue, va, svld1_f64(ptrue, c0 + row), vw0);
++            vb = svmls_f64_x(ptrue, vb, svld1_f64(ptrue, c0 + row + vl), vw0);
++            va = svmls_f64_x(ptrue, va, svld1_f64(ptrue, c1 + row), vw1);
++            vb = svmls_f64_x(ptrue, vb, svld1_f64(ptrue, c1 + row + vl), vw1);
++            va = svmls_f64_x(ptrue, va, svld1_f64(ptrue, c2 + row), vw2);
++            vb = svmls_f64_x(ptrue, vb, svld1_f64(ptrue, c2 + row + vl), vw2);
++            va = svmls_f64_x(ptrue, va, svld1_f64(ptrue, c3 + row), vw3);
++            vb = svmls_f64_x(ptrue, vb, svld1_f64(ptrue, c3 + row + vl), vw3);
++            svst1_f64(ptrue, w + row, va);
++            svst1_f64(ptrue, w + row + vl, vb);
++        }
++        if (row + vl <= m) {
+             svfloat64_t vw = svld1_f64(ptrue, w + row);
+             vw = svmls_f64_x(ptrue, vw, svld1_f64(ptrue, c0 + row), vw0);
+             vw = svmls_f64_x(ptrue, vw, svld1_f64(ptrue, c1 + row), vw1);
+             vw = svmls_f64_x(ptrue, vw, svld1_f64(ptrue, c2 + row), vw2);
+             vw = svmls_f64_x(ptrue, vw, svld1_f64(ptrue, c3 + row), vw3);
+             svst1_f64(ptrue, w + row, vw);
++            row += vl;
+         }
+         if (row < m) {
+             svbool_t pg = svwhilelt_b64(row, m);
+@@ -3075,6 +3643,7 @@ inline void UnitLowerTrsv1(int m, const double* __restrict panel, int lda, doubl
+ 
+ inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda, double* __restrict x) noexcept {
+     const int vl = (int)svcntd();
++    const int vl2 = 2 * vl;
+     const svbool_t ptrue = svptrue_b64();
+     int col = m - 1;
+     for (; col >= 3; col -= 4) {
+@@ -3087,12 +3656,25 @@ inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda,
+         svfloat64_t s0 = svdup_n_f64(0.0), s1 = svdup_n_f64(0.0);
+         svfloat64_t s2 = svdup_n_f64(0.0), s3 = svdup_n_f64(0.0);
+         int row = c3i + 1;
+-        for (; row + vl <= m; row += vl) {
++        for (; row + vl2 <= m; row += vl2) {
++            svfloat64_t vx0 = svld1_f64(ptrue, x + row);
++            svfloat64_t vx1 = svld1_f64(ptrue, x + row + vl);
++            s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + row), vx0);
++            s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + row), vx0);
++            s2 = svmla_f64_x(ptrue, s2, svld1_f64(ptrue, c2 + row), vx0);
++            s3 = svmla_f64_x(ptrue, s3, svld1_f64(ptrue, c3 + row), vx0);
++            s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + row + vl), vx1);
++            s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + row + vl), vx1);
++            s2 = svmla_f64_x(ptrue, s2, svld1_f64(ptrue, c2 + row + vl), vx1);
++            s3 = svmla_f64_x(ptrue, s3, svld1_f64(ptrue, c3 + row + vl), vx1);
++        }
++        if (row + vl <= m) {
+             svfloat64_t vx = svld1_f64(ptrue, x + row);
+             s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + row), vx);
+             s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + row), vx);
+             s2 = svmla_f64_x(ptrue, s2, svld1_f64(ptrue, c2 + row), vx);
+             s3 = svmla_f64_x(ptrue, s3, svld1_f64(ptrue, c3 + row), vx);
++            row += vl;
+         }
+         if (row < m) {
+             svbool_t pg = svwhilelt_b64(row, m);
+@@ -3124,6 +3706,175 @@ inline void UnitLowerTransTrsv1(int m, const double* __restrict panel, int lda,
+     }
+ }
+ 
++// Column-outer L1-tiled ARM64 SVE GEMV (8 KB tile, col += 8, k += 2*vl = 64B full cache line on 256b SVE):
++// 32x fewer TLB misses than 8*vl=32-row kernel on large-lda dense panels (CurlCurl/nlpkkt/Cube_Coup/Long_Coup)!
++// Uses 10/32 Z regs (zero spills), 1 L1 load + 1 L1 store per 8 FMAs, and unrolled 2*vl for -O2 GCC 10.3.1.
++inline bool L21GemvTileColOuter1(int m, int lda, int r0, int len,
++                                 const double* __restrict panel, const double* __restrict curX,
++                                 double* __restrict acc) noexcept {
++    const int vl = (int)svcntd();
++    const int vl2 = 2 * vl;
++    const svbool_t ptrue = svptrue_b64();
++    bool inited = false;
++    int col = 0;
++    for (; col + 8 <= m; col += 8) {
++        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
++        const double x4 = curX[col + 4], x5 = curX[col + 5], x6 = curX[col + 6], x7 = curX[col + 7];
++        if (x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0 &&
++            x4 == 0.0 && x5 == 0.0 && x6 == 0.0 && x7 == 0.0) continue;
++        svfloat64_t vx0 = svdup_n_f64(x0), vx1 = svdup_n_f64(x1);
++        svfloat64_t vx2 = svdup_n_f64(x2), vx3 = svdup_n_f64(x3);
++        svfloat64_t vx4 = svdup_n_f64(x4), vx5 = svdup_n_f64(x5);
++        svfloat64_t vx6 = svdup_n_f64(x6), vx7 = svdup_n_f64(x7);
++        const double* p0 = panel + (size_t)col * lda + r0;
++        const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
++        const double* p4 = p3 + lda, *p5 = p4 + lda, *p6 = p5 + lda, *p7 = p6 + lda;
++        int k = 0;
++        if (!inited) {
++            for (; k + vl2 <= len; k += vl2) {
++                svfloat64_t a0 = svmul_f64_x(ptrue, svld1_f64(ptrue, p0 + k), vx0);
++                svfloat64_t a1 = svmul_f64_x(ptrue, svld1_f64(ptrue, p0 + k + vl), vx0);
++                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p1 + k), vx1);
++                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p1 + k + vl), vx1);
++                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p2 + k), vx2);
++                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p2 + k + vl), vx2);
++                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p3 + k), vx3);
++                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p3 + k + vl), vx3);
++                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p4 + k), vx4);
++                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p4 + k + vl), vx4);
++                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p5 + k), vx5);
++                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p5 + k + vl), vx5);
++                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p6 + k), vx6);
++                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p6 + k + vl), vx6);
++                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p7 + k), vx7);
++                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p7 + k + vl), vx7);
++                svst1_f64(ptrue, acc + k, a0);
++                svst1_f64(ptrue, acc + k + vl, a1);
++            }
++            for (; k < len; k += vl) {
++                svbool_t pg = svwhilelt_b64(k, len);
++                svfloat64_t a0 = svmul_f64_x(pg, svld1_f64(pg, p0 + k), vx0);
++                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p1 + k), vx1);
++                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p2 + k), vx2);
++                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p3 + k), vx3);
++                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p4 + k), vx4);
++                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p5 + k), vx5);
++                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p6 + k), vx6);
++                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p7 + k), vx7);
++                svst1_f64(pg, acc + k, a0);
++            }
++            inited = true;
++        } else {
++            for (; k + vl2 <= len; k += vl2) {
++                svfloat64_t a0 = svld1_f64(ptrue, acc + k);
++                svfloat64_t a1 = svld1_f64(ptrue, acc + k + vl);
++                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p0 + k), vx0);
++                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p0 + k + vl), vx0);
++                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p1 + k), vx1);
++                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p1 + k + vl), vx1);
++                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p2 + k), vx2);
++                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p2 + k + vl), vx2);
++                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p3 + k), vx3);
++                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p3 + k + vl), vx3);
++                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p4 + k), vx4);
++                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p4 + k + vl), vx4);
++                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p5 + k), vx5);
++                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p5 + k + vl), vx5);
++                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p6 + k), vx6);
++                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p6 + k + vl), vx6);
++                a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p7 + k), vx7);
++                a1 = svmla_f64_x(ptrue, a1, svld1_f64(ptrue, p7 + k + vl), vx7);
++                svst1_f64(ptrue, acc + k, a0);
++                svst1_f64(ptrue, acc + k + vl, a1);
++            }
++            for (; k < len; k += vl) {
++                svbool_t pg = svwhilelt_b64(k, len);
++                svfloat64_t a0 = svld1_f64(pg, acc + k);
++                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p0 + k), vx0);
++                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p1 + k), vx1);
++                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p2 + k), vx2);
++                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p3 + k), vx3);
++                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p4 + k), vx4);
++                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p5 + k), vx5);
++                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p6 + k), vx6);
++                a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p7 + k), vx7);
++                svst1_f64(pg, acc + k, a0);
++            }
++        }
++    }
++    if (col + 4 <= m) {
++        const double x0 = curX[col + 0], x1 = curX[col + 1], x2 = curX[col + 2], x3 = curX[col + 3];
++        if (x0 != 0.0 || x1 != 0.0 || x2 != 0.0 || x3 != 0.0) {
++            svfloat64_t vx0 = svdup_n_f64(x0), vx1 = svdup_n_f64(x1);
++            svfloat64_t vx2 = svdup_n_f64(x2), vx3 = svdup_n_f64(x3);
++            const double* p0 = panel + (size_t)col * lda + r0;
++            const double* p1 = p0 + lda, *p2 = p1 + lda, *p3 = p2 + lda;
++            int k = 0;
++            if (!inited) {
++                for (; k + vl <= len; k += vl) {
++                    svfloat64_t a0 = svmul_f64_x(ptrue, svld1_f64(ptrue, p0 + k), vx0);
++                    a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p1 + k), vx1);
++                    a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p2 + k), vx2);
++                    a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p3 + k), vx3);
++                    svst1_f64(ptrue, acc + k, a0);
++                }
++                if (k < len) {
++                    svbool_t pg = svwhilelt_b64(k, len);
++                    svfloat64_t a0 = svmul_f64_x(pg, svld1_f64(pg, p0 + k), vx0);
++                    a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p1 + k), vx1);
++                    a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p2 + k), vx2);
++                    a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p3 + k), vx3);
++                    svst1_f64(pg, acc + k, a0);
++                }
++                inited = true;
++            } else {
++                for (; k + vl <= len; k += vl) {
++                    svfloat64_t a0 = svld1_f64(ptrue, acc + k);
++                    a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p0 + k), vx0);
++                    a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p1 + k), vx1);
++                    a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p2 + k), vx2);
++                    a0 = svmla_f64_x(ptrue, a0, svld1_f64(ptrue, p3 + k), vx3);
++                    svst1_f64(ptrue, acc + k, a0);
++                }
++                if (k < len) {
++                    svbool_t pg = svwhilelt_b64(k, len);
++                    svfloat64_t a0 = svld1_f64(pg, acc + k);
++                    a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p0 + k), vx0);
++                    a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p1 + k), vx1);
++                    a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p2 + k), vx2);
++                    a0 = svmla_f64_x(pg, a0, svld1_f64(pg, p3 + k), vx3);
++                    svst1_f64(pg, acc + k, a0);
++                }
++            }
++        }
++        col += 4;
++    }
++    for (; col < m; ++col) {
++        const double x0 = curX[col];
++        if (x0 == 0.0) continue;
++        svfloat64_t vx0 = svdup_n_f64(x0);
++        const double* p0 = panel + (size_t)col * lda + r0;
++        int k = 0;
++        if (!inited) {
++            for (; k + vl <= len; k += vl) svst1_f64(ptrue, acc + k, svmul_f64_x(ptrue, svld1_f64(ptrue, p0 + k), vx0));
++            if (k < len) {
++                svbool_t pg = svwhilelt_b64(k, len);
++                svst1_f64(pg, acc + k, svmul_f64_x(pg, svld1_f64(pg, p0 + k), vx0));
++            }
++            inited = true;
++        } else {
++            for (; k + vl <= len; k += vl) {
++                svst1_f64(ptrue, acc + k, svmla_f64_x(ptrue, svld1_f64(ptrue, acc + k), svld1_f64(ptrue, p0 + k), vx0));
++            }
++            if (k < len) {
++                svbool_t pg = svwhilelt_b64(k, len);
++                svst1_f64(pg, acc + k, svmla_f64_x(pg, svld1_f64(pg, acc + k), svld1_f64(pg, p0 + k), vx0));
++            }
++        }
++    }
++    return inited;
++}
++
+ template <int Mode>
+ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
+                      const double* __restrict panel, const double* __restrict curX,
+@@ -3134,6 +3885,16 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
+     if (HandleSmallML21Scatter1<Mode>(m, lda, rBeg, rEnd, panel, curX, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi)) {
+         return;
+     }
++    if (m >= 16 && (rEnd - rBeg) >= 128) {
++        alignas(64) double acc[1024];
++        for (int r0 = rBeg; r0 < rEnd; r0 += 1024) {
++            const int len = std::min(1024, rEnd - r0);
++            if (L21GemvTileColOuter1(m, lda, r0, len, panel, curX, acc)) {
++                ScatterTmpChunk1<Mode>(r0, len, acc, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
++            }
++        }
++        return;
++    }
+     const int vl = (int)svcntd();
+     const int step8 = 8 * vl;
+     const int step4 = 4 * vl;
+@@ -3273,6 +4034,15 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
+                           const double* __restrict curX, double* __restrict outBuf) noexcept {
+     const int cnt = lda - m;
+     if (cnt <= 0) return;
++    if (m >= 16 && cnt >= 128) {
++        for (int r0 = m; r0 < lda; r0 += 1024) {
++            const int len = std::min(1024, lda - r0);
++            if (!L21GemvTileColOuter1(m, lda, r0, len, panel, curX, outBuf + (r0 - m))) {
++                std::fill_n(outBuf + (r0 - m), (size_t)len, 0.0);
++            }
++        }
++        return;
++    }
+     const int vl = (int)svcntd();
+     const int step4 = 4 * vl;
+     const svbool_t ptrue = svptrue_b64();
+@@ -3332,36 +4102,67 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
+ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
+                                 const double* __restrict panel, const int32_t* __restrict rowIds,
+                                 const double* __restrict x, double* __restrict uBuf, double* __restrict wOut) noexcept {
+-    const int cnt = rEnd - rBeg;
+-    if (cnt <= 0) {
+-        std::fill_n(wOut, m, 0.0);
+-        return;
+-    }
+-    if (m == 1) {
+-        const double* c0 = panel + rBeg;
+-        double s0 = 0.0;
+-        for (int k = 0; k < cnt; ++k) s0 += c0[k] * x[rowIds[rBeg + k]];
+-        wOut[0] = s0;
++    const int vl = (int)svcntd();
++    if (HandleSmallL21TransGather1(m, lda, rBeg, rEnd, vl, panel, rowIds, x, wOut)) {
+         return;
+     }
+-    for (int k = 0; k < cnt; ++k) {
+-        if (k + 20 < cnt) PrefetchReadT0(&x[rowIds[rBeg + k + 20]]);
+-        uBuf[k] = x[rowIds[rBeg + k]];
+-    }
+-    const int vl = (int)svcntd();
++    const int cnt = rEnd - rBeg;
++    const int vl2 = 2 * vl;
+     const svbool_t ptrue = svptrue_b64();
+-    auto runSlice = [&](int k0, int kEnd, bool accumulate) noexcept {
++    constexpr int kBlock = 4096;
++    const int step = (cnt <= kBlock || m <= 16) ? cnt : kBlock;
++    for (int k0 = 0; k0 < cnt; k0 += step) {
++        const int len = std::min(step, cnt - k0);
++        const bool accumulate = (k0 > 0);
++        const int32_t* __restrict rPtr = rowIds + rBeg + k0;
++        int gk = 0;
++        for (; gk + 4 <= len; gk += 4) {
++            if (gk + 24 < len) {
++                PrefetchReadT0(&x[rPtr[gk + 24]]);
++                PrefetchReadT0(&x[rPtr[gk + 25]]);
++                PrefetchReadT0(&x[rPtr[gk + 26]]);
++                PrefetchReadT0(&x[rPtr[gk + 27]]);
++            }
++            float64x2_t v0 = vsetq_lane_f64(x[rPtr[gk + 1]], vdupq_n_f64(x[rPtr[gk + 0]]), 1);
++            float64x2_t v1 = vsetq_lane_f64(x[rPtr[gk + 3]], vdupq_n_f64(x[rPtr[gk + 2]]), 1);
++            vst1q_f64(uBuf + gk + 0, v0);
++            vst1q_f64(uBuf + gk + 2, v1);
++        }
++        for (; gk < len; ++gk) uBuf[gk] = x[rPtr[gk]];
++
+         int col = 0;
+         for (; col + 8 <= m; col += 8) {
+-            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg;
++            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg + k0;
+             const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
+             const double* c4 = c3 + lda, *c5 = c4 + lda, *c6 = c5 + lda, *c7 = c6 + lda;
+             svfloat64_t s0 = svdup_n_f64(0.0), s1 = svdup_n_f64(0.0);
+             svfloat64_t s2 = svdup_n_f64(0.0), s3 = svdup_n_f64(0.0);
+             svfloat64_t s4 = svdup_n_f64(0.0), s5 = svdup_n_f64(0.0);
+             svfloat64_t s6 = svdup_n_f64(0.0), s7 = svdup_n_f64(0.0);
+-            int k = k0;
+-            for (; k + vl <= kEnd; k += vl) {
++            int k = 0;
++            // 2*vl unroll = 1 full 64-byte cache line per iteration on 256-bit SVE (halves -O2 loop overhead)
++            for (; k + vl2 <= len; k += vl2) {
++                svfloat64_t vu0 = svld1_f64(ptrue, uBuf + k);
++                svfloat64_t vu1 = svld1_f64(ptrue, uBuf + k + vl);
++                s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + k), vu0);
++                s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + k), vu0);
++                s2 = svmla_f64_x(ptrue, s2, svld1_f64(ptrue, c2 + k), vu0);
++                s3 = svmla_f64_x(ptrue, s3, svld1_f64(ptrue, c3 + k), vu0);
++                s4 = svmla_f64_x(ptrue, s4, svld1_f64(ptrue, c4 + k), vu0);
++                s5 = svmla_f64_x(ptrue, s5, svld1_f64(ptrue, c5 + k), vu0);
++                s6 = svmla_f64_x(ptrue, s6, svld1_f64(ptrue, c6 + k), vu0);
++                s7 = svmla_f64_x(ptrue, s7, svld1_f64(ptrue, c7 + k), vu0);
++
++                s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + k + vl), vu1);
++                s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + k + vl), vu1);
++                s2 = svmla_f64_x(ptrue, s2, svld1_f64(ptrue, c2 + k + vl), vu1);
++                s3 = svmla_f64_x(ptrue, s3, svld1_f64(ptrue, c3 + k + vl), vu1);
++                s4 = svmla_f64_x(ptrue, s4, svld1_f64(ptrue, c4 + k + vl), vu1);
++                s5 = svmla_f64_x(ptrue, s5, svld1_f64(ptrue, c5 + k + vl), vu1);
++                s6 = svmla_f64_x(ptrue, s6, svld1_f64(ptrue, c6 + k + vl), vu1);
++                s7 = svmla_f64_x(ptrue, s7, svld1_f64(ptrue, c7 + k + vl), vu1);
++            }
++            if (k + vl <= len) {
+                 svfloat64_t vu = svld1_f64(ptrue, uBuf + k);
+                 s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + k), vu);
+                 s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + k), vu);
+@@ -3371,9 +4172,10 @@ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
+                 s5 = svmla_f64_x(ptrue, s5, svld1_f64(ptrue, c5 + k), vu);
+                 s6 = svmla_f64_x(ptrue, s6, svld1_f64(ptrue, c6 + k), vu);
+                 s7 = svmla_f64_x(ptrue, s7, svld1_f64(ptrue, c7 + k), vu);
++                k += vl;
+             }
+-            if (k < kEnd) {
+-                svbool_t pg = svwhilelt_b64(k, kEnd);
++            if (k < len) {
++                svbool_t pg = svwhilelt_b64(k, len);
+                 svfloat64_t vu = svld1_f64(pg, uBuf + k);
+                 s0 = svmla_f64_m(pg, s0, svld1_f64(pg, c0 + k), vu);
+                 s1 = svmla_f64_m(pg, s1, svld1_f64(pg, c1 + k), vu);
+@@ -3397,20 +4199,33 @@ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
+             }
+         }
+         for (; col + 4 <= m; col += 4) {
+-            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg;
++            const double* c0 = panel + (size_t)(col + 0) * lda + rBeg + k0;
+             const double* c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
+             svfloat64_t s0 = svdup_n_f64(0.0), s1 = svdup_n_f64(0.0);
+             svfloat64_t s2 = svdup_n_f64(0.0), s3 = svdup_n_f64(0.0);
+-            int k = k0;
+-            for (; k + vl <= kEnd; k += vl) {
++            int k = 0;
++            for (; k + vl2 <= len; k += vl2) {
++                svfloat64_t vu0 = svld1_f64(ptrue, uBuf + k);
++                svfloat64_t vu1 = svld1_f64(ptrue, uBuf + k + vl);
++                s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + k), vu0);
++                s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + k), vu0);
++                s2 = svmla_f64_x(ptrue, s2, svld1_f64(ptrue, c2 + k), vu0);
++                s3 = svmla_f64_x(ptrue, s3, svld1_f64(ptrue, c3 + k), vu0);
++                s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + k + vl), vu1);
++                s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + k + vl), vu1);
++                s2 = svmla_f64_x(ptrue, s2, svld1_f64(ptrue, c2 + k + vl), vu1);
++                s3 = svmla_f64_x(ptrue, s3, svld1_f64(ptrue, c3 + k + vl), vu1);
++            }
++            if (k + vl <= len) {
+                 svfloat64_t vu = svld1_f64(ptrue, uBuf + k);
+                 s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + k), vu);
+                 s1 = svmla_f64_x(ptrue, s1, svld1_f64(ptrue, c1 + k), vu);
+                 s2 = svmla_f64_x(ptrue, s2, svld1_f64(ptrue, c2 + k), vu);
+                 s3 = svmla_f64_x(ptrue, s3, svld1_f64(ptrue, c3 + k), vu);
++                k += vl;
+             }
+-            if (k < kEnd) {
+-                svbool_t pg = svwhilelt_b64(k, kEnd);
++            if (k < len) {
++                svbool_t pg = svwhilelt_b64(k, len);
+                 svfloat64_t vu = svld1_f64(pg, uBuf + k);
+                 s0 = svmla_f64_m(pg, s0, svld1_f64(pg, c0 + k), vu);
+                 s1 = svmla_f64_m(pg, s1, svld1_f64(pg, c1 + k), vu);
+@@ -3426,26 +4241,19 @@ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
+             }
+         }
+         for (; col < m; ++col) {
+-            const double* c0 = panel + (size_t)col * lda + rBeg;
++            const double* c0 = panel + (size_t)col * lda + rBeg + k0;
+             svfloat64_t s0 = svdup_n_f64(0.0);
+-            int k = k0;
+-            for (; k + vl <= kEnd; k += vl) {
++            int k = 0;
++            for (; k + vl <= len; k += vl) {
+                 s0 = svmla_f64_x(ptrue, s0, svld1_f64(ptrue, c0 + k), svld1_f64(ptrue, uBuf + k));
+             }
+-            if (k < kEnd) {
+-                svbool_t pg = svwhilelt_b64(k, kEnd);
++            if (k < len) {
++                svbool_t pg = svwhilelt_b64(k, len);
+                 s0 = svmla_f64_m(pg, s0, svld1_f64(pg, c0 + k), svld1_f64(pg, uBuf + k));
+             }
+             if (!accumulate) wOut[col] = svaddv_f64(ptrue, s0);
+             else wOut[col] += svaddv_f64(ptrue, s0);
+         }
+-    };
+-    if (cnt <= 4096 || m <= 16) {
+-        runSlice(0, cnt, false);
+-    } else {
+-        for (int k0 = 0; k0 < cnt; k0 += 4096) {
+-            runSlice(k0, std::min(k0 + 4096, cnt), k0 > 0);
+-        }
+     }
+ }
+ 
+diff --git a/src/solve_plan.hpp b/src/solve_plan.hpp
+index d26b793..45907bc 100644
+--- a/src/solve_plan.hpp
++++ b/src/solve_plan.hpp
+@@ -76,9 +76,14 @@ struct TopLevelGroup {
+     std::vector<int> smallNodes;
+     std::vector<int32_t> smallTopIdx;
+     std::vector<int64_t> smallSendOff;
++    bool smallNoConflict = false;
+     std::vector<int> bigNodes;
+     std::vector<int32_t> bigTopIdx;
+     bool bwdBigBalanced = false;
++    bool bwdUseTeams = false;
++    std::vector<int32_t> bwdTeamBi;
++    std::vector<int32_t> bwdTeamBeg;
++    std::vector<int32_t> bwdTeamSize;
+ };
+ 
+ // Purely symbolic fingerprint: independent of numeric values, swaps, 2x2 pivots, or buffer reallocation.
+@@ -452,6 +457,7 @@ inline std::shared_ptr<const SymbolicPlan> BuildSymbolicPlan(const NcsLdlFactorD
+         }
+ 
+         sp->fwdTopLevels.resize(maxFwdLv + 1);
++        std::vector<int32_t> seenRowLv(f.n, -1);
+         for (int l = 0; l <= maxFwdLv; ++l) {
+             int cnt = (int)tmpFwd[l].size();
+             auto& grp = sp->fwdTopLevels[l];
+@@ -464,6 +470,26 @@ inline std::shared_ptr<const SymbolicPlan> BuildSymbolicPlan(const NcsLdlFactorD
+                     if (deterministic) grp.smallTopIdx.push_back(supToTopIdx[j]);
+                 }
+             }
++            // Detect conflict-free smallNode levels so non-deterministic forward scatter avoids AtomicSubDouble CAS loops
++            if (grp.smallNodes.size() >= 2) {
++                bool conflict = false;
++                for (int j : grp.smallNodes) {
++                    const int m = f.supColStart[j + 1] - f.supColStart[j];
++                    const int rowStart = f.supRowPtr[j];
++                    const int lda = f.supRowPtr[j + 1] - rowStart;
++                    const int32_t* rowIds = f.supRowIds + rowStart;
++                    for (int r = m; r < lda; ++r) {
++                        const int row = rowIds[r];
++                        if (seenRowLv[row] == l) {
++                            conflict = true;
++                            break;
++                        }
++                        seenRowLv[row] = l;
++                    }
++                    if (conflict) break;
++                }
++                grp.smallNoConflict = !conflict;
++            }
+         }
+ 
+         if (deterministic) {
+@@ -550,17 +576,61 @@ inline std::shared_ptr<const SymbolicPlan> BuildSymbolicPlan(const NcsLdlFactorD
+                 if (isBigNode(j, cnt)) grp.bigNodes.push_back(j);
+                 else grp.smallNodes.push_back(j);
+             }
+-            if (grp.bigNodes.size() >= 2) {
+-                int64_t sumArea = 0, maxArea = 0;
+-                for (int j : grp.bigNodes) {
++            const int nBig = (int)grp.bigNodes.size();
++            if (nBig >= 2) {
++                std::vector<int64_t> bWork(nBig, 1);
++                int64_t sumWork = 0, maxWork = 0;
++                for (int bi = 0; bi < nBig; ++bi) {
++                    int j = grp.bigNodes[bi];
+                     int sz = f.supColStart[j + 1] - f.supColStart[j];
+                     int r = (f.supRowPtr[j + 1] - f.supRowPtr[j]) - sz;
+-                    int64_t a = std::max<int64_t>(1, (int64_t)r * sz);
+-                    sumArea += a;
+-                    if (a > maxArea) maxArea = a;
++                    int64_t w = std::max<int64_t>(1, (int64_t)r * sz + ((int64_t)sz * sz) / 2);
++                    bWork[bi] = w;
++                    sumWork += w;
++                    if (w > maxWork) maxWork = w;
++                }
++                grp.bwdBigBalanced = (maxWork * 4 * (int64_t)nBig <= sumWork * 5);
++
++                // Greedy bottleneck-minimizing proportional team allocation for 2 <= nBig < T:
++                // Handles heterogeneous sibling bigNodes in 2 barriers total (concurrent L21^T + L22^T TRSV).
++                if (nBig < T) {
++                    std::vector<int> tSz(nBig, 1);
++                    int remT = T - nBig;
++                    while (remT > 0) {
++                        int bestBi = 0;
++                        double bestLoad = (double)bWork[0] / (double)tSz[0];
++                        for (int bi = 1; bi < nBig; ++bi) {
++                            double load = (double)bWork[bi] / (double)tSz[bi];
++                            if (load > bestLoad) {
++                                bestLoad = load;
++                                bestBi = bi;
++                            }
++                        }
++                        tSz[bestBi]++;
++                        remT--;
++                    }
++                    double maxPerT = 0.0;
++                    for (int bi = 0; bi < nBig; ++bi) {
++                        double load = (double)bWork[bi] / (double)tSz[bi];
++                        if (load > maxPerT) maxPerT = load;
++                    }
++                    const double idealPerT = (double)sumWork / (double)T;
++                    if (maxPerT <= 1.22 * idealPerT) {
++                        grp.bwdUseTeams = true;
++                        grp.bwdTeamBi.resize(T);
++                        grp.bwdTeamBeg.resize(T);
++                        grp.bwdTeamSize.resize(T);
++                        int cur = 0;
++                        for (int bi = 0; bi < nBig; ++bi) {
++                            for (int k = 0; k < tSz[bi]; ++k) {
++                                grp.bwdTeamBi[cur + k] = bi;
++                                grp.bwdTeamBeg[cur + k] = cur;
++                                grp.bwdTeamSize[cur + k] = tSz[bi];
++                            }
++                            cur += tSz[bi];
++                        }
++                    }
+                 }
+-                // Only use fixed team split when sibling bigNodes are well-balanced (within 25% of mean)
+-                grp.bwdBigBalanced = (maxArea * 4 * (int64_t)grp.bigNodes.size() <= sumArea * 5);
+             }
+         }
+     }
+@@ -575,7 +645,12 @@ inline std::shared_ptr<const FactorPlan> BuildNumericPlan(const NcsLdlFactorData
+     plan->fp = NumericFingerprint::make(f, reqThreads, deterministic, affMode);
+     plan->effThreads = sym->effThreads;
+     plan->deterministic = sym->deterministic;
+-    plan->cpuMap = sym->cpuMap;
++    if (plan->effThreads > 1) {
++        const size_t facBytes = (f.nFacNz > 0) ? ((size_t)f.nFacNz * sizeof(double)) : 0;
++        plan->cpuMap = GetCpuTopology().buildAdaptiveDomainAssignment(plan->effThreads, f.values, facBytes);
++    } else {
++        plan->cpuMap = sym->cpuMap;
++    }
+     plan->sym = std::move(sym);
+ 
+     if (f.hasScale != 0 && f.rhsScale && f.permInv && f.n > 0) {
+@@ -751,25 +826,18 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+     if ((int)ws.wPriv.size() < T) ws.wPriv.resize(T);
+     if ((int)ws.uPriv.size() < T) ws.uPriv.resize(T);
+     if (useTopBuf) {
+-        if ((int)ws.topPriv.size() < T) {
+-            int oldSz = (int)ws.topPriv.size();
+-            ws.topPriv.resize(T);
+-            for (int t = oldSz; t < T; ++t) {
+-                ws.topPriv[t].ensure((size_t)sp.nTopCols + 8);
+-                std::fill_n(ws.topPriv[t].data, ws.topPriv[t].cap, 0.0);
+-            }
+-        }
++        if ((int)ws.topPriv.size() < T) ws.topPriv.resize(T);
+         ws.dirtyLo.assign(T, sp.nTopCols);
+         ws.dirtyHi.assign(T, -1);
+     }
+ 
+-    for (int t = 0; t < T; ++t) {
+-        ws.wPriv[t].ensure((size_t)sp.maxSupSize + 8);
+-        ws.uPriv[t].ensure((size_t)std::max(1, sp.maxRowsRest) + 8);
+-        if (useTopBuf && ws.topPriv[t].cap < (size_t)sp.nTopCols + 8) {
+-            ws.topPriv[t].ensure((size_t)sp.nTopCols + 8);
+-            std::fill_n(ws.topPriv[t].data, ws.topPriv[t].cap, 0.0);
+-        }
++    const size_t wNeed = (size_t)sp.maxSupSize + 8;
++    const size_t uNeed = (size_t)std::max(1, sp.maxRowsRest) + 8;
++    const size_t topNeed = useTopBuf ? ((size_t)sp.nTopCols + 8) : 0;
++
++    if (T == 1) {
++        ws.wPriv[0].ensure(wNeed);
++        ws.uPriv[0].ensure(uNeed);
+     }
+ 
+     const int32_t* __restrict inGather = sp.inGatherIdx.data();
+@@ -878,7 +946,15 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+     const size_t nDynPhases = sp.fwdTopLevels.size() + sp.bwdTopLevels.size() + 2;
+     ws.ensureDynCursors(nDynPhases);
+ 
+-    GetSpinPool().parallelRun(T, sp.cpuMap, [&](int tid, int numT) {
++    GetSpinPool().parallelRun(T, plan.cpuMap, [&](int tid, int numT) {
++        // Per-thread NUMA-local first-touch allocation for private scratchpads (zero extra barriers)
++        ws.wPriv[tid].ensure(wNeed);
++        ws.uPriv[tid].ensure(uNeed);
++        if (useTopBuf && ws.topPriv[tid].cap < topNeed) {
++            ws.topPriv[tid].ensure(topNeed);
++            std::fill_n(ws.topPriv[tid].data, ws.topPriv[tid].cap, 0.0);
++        }
++
+         int barPhase = 0;
+         size_t dynIdx = 0;
+         double* __restrict w = ws.wPriv[tid].data;
+@@ -981,21 +1057,35 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                 const int tcBeg = std::min(nTop, tid * chunk);
+                 const int tcEnd = std::min(nTop, (tid + 1) * chunk);
+ 
++                // Cache-blocked sequential reduction (256 doubles = 2 KB L1-hot tile):
++                // Eliminates T-way strided cache/TLB thrashing while preserving exact t=0..numT-1 deterministic order.
+                 if (tcBeg < tcEnd) {
+-                    for (int tc = tcBeg; tc < tcEnd; ++tc) {
+-                        double sum = 0.0;
++                    alignas(64) double acc[256];
++                    for (int tc0 = tcBeg; tc0 < tcEnd; tc0 += 256) {
++                        const int len = std::min(256, tcEnd - tc0);
++                        const int tcHi = tc0 + len - 1;
++                        bool anyActive = false;
+                         for (int t = 0; t < numT; ++t) {
+-                            if (tc >= ws.dirtyLo[t] && tc <= ws.dirtyHi[t]) {
+-                                double v = ws.topPriv[t].data[tc];
+-                                uint64_t bits;
+-                                std::memcpy(&bits, &v, sizeof(bits));
+-                                if (bits != 0) {
+-                                    sum += v;
+-                                    ws.topPriv[t].data[tc] = 0.0;
+-                                }
++                            const int lo = ws.dirtyLo[t];
++                            const int hi = ws.dirtyHi[t];
++                            if (lo > tcHi || hi < tc0) continue;
++                            const int sBeg = std::max(tc0, lo) - tc0;
++                            const int sEnd = std::min(tcHi, hi) - tc0 + 1;
++                            double* __restrict src = ws.topPriv[t].data + tc0;
++                            if (!anyActive) {
++                                std::fill_n(acc, (size_t)len, 0.0);
++                                anyActive = true;
++                            }
++                            for (int k = sBeg; k < sEnd; ++k) {
++                                acc[k] += src[k];
++                                src[k] = 0.0;
++                            }
++                        }
++                        if (anyActive) {
++                            for (int k = 0; k < len; ++k) {
++                                if (acc[k] != 0.0) yP[topToCol[tc0 + k]] -= acc[k];
+                             }
+                         }
+-                        if (sum != 0.0) yP[topToCol[tc]] -= sum;
+                     }
+                 }
+                 ws.barrier.wait(barPhase);
+@@ -1061,6 +1151,8 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                         if (lda > m) {
+                             if (sp.deterministic) {
+                                 K.l21GemvToBuf1(m, lda, panel, curX, sendBuf + grp.smallSendOff[idx]);
++                            } else if (grp.smallNoConflict) {
++                                K.l21GemvScatter1[0](m, lda, m, lda, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
+                             } else {
+                                 K.l21GemvScatter1[3](m, lda, m, lda, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
+                             }
+@@ -1196,21 +1288,11 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                     }
+                 }
+                 ws.barrier.wait(barPhase);
+-            } else if (nBig >= 2 && grp.bwdBigBalanced) {
+-                // Partition numT threads into nBig disjoint deterministic teams (balanced work guaranteed)
+-                const int base = numT / nBig;
+-                const int rem = numT % nBig;
+-                const int splitT = rem * (base + 1);
+-                int myBi, tBeg, lnumT;
+-                if (tid < splitT) {
+-                    myBi = tid / (base + 1);
+-                    tBeg = myBi * (base + 1);
+-                    lnumT = base + 1;
+-                } else {
+-                    myBi = rem + (tid - splitT) / base;
+-                    tBeg = splitT + (myBi - rem) * base;
+-                    lnumT = base;
+-                }
++            } else if (nBig >= 2 && grp.bwdUseTeams) {
++                // Proportional bottleneck-balanced disjoint teams (precomputed in SymbolicPlan; 2 barriers total)
++                const int myBi = grp.bwdTeamBi[tid];
++                const int tBeg = grp.bwdTeamBeg[tid];
++                const int lnumT = grp.bwdTeamSize[tid];
+                 const int ltid = tid - tBeg;
+                 const int j = grp.bigNodes[myBi];
+                 const int bj = f.supColStart[j];
+@@ -1432,25 +1514,18 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
+     if ((int)ws.wPriv.size() < T) ws.wPriv.resize(T);
+     if ((int)ws.uPriv.size() < T) ws.uPriv.resize(T);
+     if (useTopBuf) {
+-        if ((int)ws.topPriv.size() < T) {
+-            int oldSz = (int)ws.topPriv.size();
+-            ws.topPriv.resize(T);
+-            for (int t = oldSz; t < T; ++t) {
+-                ws.topPriv[t].ensure((size_t)sp.nTopCols * nRhs + 8);
+-                std::fill_n(ws.topPriv[t].data, ws.topPriv[t].cap, 0.0);
+-            }
+-        }
++        if ((int)ws.topPriv.size() < T) ws.topPriv.resize(T);
+         ws.dirtyLo.assign(T, sp.nTopCols);
+         ws.dirtyHi.assign(T, -1);
+     }
+ 
+-    for (int t = 0; t < T; ++t) {
+-        ws.wPriv[t].ensure((size_t)sp.maxSupSize * nRhs + 8);
+-        ws.uPriv[t].ensure((size_t)std::max(1, sp.maxRowsRest) * nRhs + 8);
+-        if (useTopBuf && ws.topPriv[t].cap < (size_t)sp.nTopCols * nRhs + 8) {
+-            ws.topPriv[t].ensure((size_t)sp.nTopCols * nRhs + 8);
+-            std::fill_n(ws.topPriv[t].data, ws.topPriv[t].cap, 0.0);
+-        }
++    const size_t wNeed = (size_t)sp.maxSupSize * (size_t)nRhs + 8;
++    const size_t uNeed = (size_t)std::max(1, sp.maxRowsRest) * (size_t)nRhs + 8;
++    const size_t topNeed = useTopBuf ? ((size_t)sp.nTopCols * (size_t)nRhs + 8) : 0;
++
++    if (T == 1) {
++        ws.wPriv[0].ensure(wNeed);
++        ws.uPriv[0].ensure(uNeed);
+     }
+ 
+     const int32_t* __restrict inGather = sp.inGatherIdx.data();
+@@ -1528,7 +1603,15 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
+     const size_t nDynPhases = sp.fwdTopLevels.size() + sp.bwdTopLevels.size() + 2;
+     ws.ensureDynCursors(nDynPhases);
+ 
+-    GetSpinPool().parallelRun(T, sp.cpuMap, [&](int tid, int numT) {
++    GetSpinPool().parallelRun(T, plan.cpuMap, [&](int tid, int numT) {
++        // Per-thread NUMA-local first-touch allocation for private scratchpads (zero extra barriers)
++        ws.wPriv[tid].ensure(wNeed);
++        ws.uPriv[tid].ensure(uNeed);
++        if (useTopBuf && ws.topPriv[tid].cap < topNeed) {
++            ws.topPriv[tid].ensure(topNeed);
++            std::fill_n(ws.topPriv[tid].data, ws.topPriv[tid].cap, 0.0);
++        }
++
+         int barPhase = 0;
+         size_t dynIdx = 0;
+         double* __restrict w = ws.wPriv[tid].data;
+@@ -1661,6 +1744,8 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
+                         if (lda > m) {
+                             if (sp.deterministic) {
+                                 K.l21GemmToBufMulti(m, lda, nRhs, panel, curX, sendBuf + (size_t)grp.smallSendOff[idx] * nRhs);
++                            } else if (grp.smallNoConflict) {
++                                K.l21GemmScatterMulti[0](m, lda, m, lda, nRhs, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
+                             } else {
+                                 K.l21GemmScatterMulti[3](m, lda, m, lda, nRhs, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
+                             }
+@@ -1764,20 +1849,10 @@ inline void ExecuteBackSolveMulti(const NcsLdlFactorData& f, const FactorPlan& p
+                     K.backwardDiagMulti(bj, m, lda, nRhs, lda > m, f, panel, swapOff[j], swapOff[j + 1], p2x2Off[j], p2x2Off[j + 1], curX, w);
+                 }
+                 ws.barrier.wait(barPhase);
+-            } else if (nBig >= 2 && grp.bwdBigBalanced) {
+-                const int base = numT / nBig;
+-                const int rem = numT % nBig;
+-                const int splitT = rem * (base + 1);
+-                int myBi, tBeg, lnumT;
+-                if (tid < splitT) {
+-                    myBi = tid / (base + 1);
+-                    tBeg = myBi * (base + 1);
+-                    lnumT = base + 1;
+-                } else {
+-                    myBi = rem + (tid - splitT) / base;
+-                    tBeg = splitT + (myBi - rem) * base;
+-                    lnumT = base;
+-                }
++            } else if (nBig >= 2 && grp.bwdUseTeams) {
++                const int myBi = grp.bwdTeamBi[tid];
++                const int tBeg = grp.bwdTeamBeg[tid];
++                const int lnumT = grp.bwdTeamSize[tid];
+                 const int ltid = tid - tBeg;
+                 const int j = grp.bigNodes[myBi];
+                 const int bj = f.supColStart[j];
