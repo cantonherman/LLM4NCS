@@ -10,9 +10,11 @@
 #endif
 
 #if defined(__linux__)
+#include <dirent.h>
 #include <pthread.h>
 #include <sched.h>
-#include <dirent.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -34,13 +36,26 @@
 namespace ncs_ext {
 
 // ============================================================================
-// Architecture-Portable Spin-Pause & Software Prefetch
+// Architecture-Portable Spin-Pause, Calibrated Spin Budgets & Software Prefetch
 // ============================================================================
+// On x86_64 (Ice Lake / Zen 4), PAUSE takes ~40-140 cycles (~20-50 ns).
+// On ARM64 non-SMT server cores (Kunpeng / Neoverse), YIELD executes as a 1-cycle
+// NOP, which previously caused 4096 spins to expire in ~3 us and trigger Linux CFS
+// sched_yield() storms + cross-NUMA migrations. ISB (~20-40 cycles) suppresses
+// coherency bus polling and, paired with calibrated spin counts, matches x86 timing.
+#if defined(__aarch64__) || defined(_M_ARM64)
+constexpr int kBarrierSpinLimit = 16384;
+constexpr int kPoolIdleSpinLimit = 131072;
+#else
+constexpr int kBarrierSpinLimit = 4096;
+constexpr int kPoolIdleSpinLimit = 32000;
+#endif
+
 inline void CpuSpinPause() noexcept {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
     _mm_pause();
 #elif defined(__aarch64__) || defined(_M_ARM64)
-    asm volatile("yield" ::: "memory");
+    asm volatile("isb" ::: "memory");
 #else
     std::atomic_signal_fence(std::memory_order_seq_cst);
 #endif
@@ -49,6 +64,14 @@ inline void CpuSpinPause() noexcept {
 inline void PrefetchReadT0(const void* ptr) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
     __builtin_prefetch(ptr, 0, 3);
+#else
+    (void)ptr;
+#endif
+}
+
+inline void PrefetchWriteT0(void* ptr) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(ptr, 1, 3);
 #else
     (void)ptr;
 #endif
@@ -184,10 +207,11 @@ inline void AtomicAddDouble(double* ptr, double val) noexcept {
 // Cross-Architecture CPU / Cache / NUMA Topology & Adaptive Affinity Policy
 // ============================================================================
 enum class AffinityPolicy {
-    Auto  = 0, // Default: unconstrained on ALL multi-NUMA & full-chip UMA; L3-spread only on 1-NUMA multi-CCD partial-chip
+    Auto  = 0, // Default: unconstrained on uniform 2-NUMA & full-chip UMA; socket/page-aware contiguous on hierarchical 4+ NUMA; L3-spread on 1-NUMA multi-CCD partial-chip
     Off   = 1, // Never call pthread_setaffinity_np
-    On    = 2, // Always spread round-robin across discovered L3/NUMA domains
-    Local = 3  // Keep workers inside the caller's NUMA node
+    On    = 2, // Contiguous block spread across discovered L3/NUMA domains
+    Local = 3, // Keep workers inside the caller's NUMA node
+    Numa  = 4  // Force page-distribution-weighted contiguous NUMA placement
 };
 
 inline AffinityPolicy GetAffinityPolicy() noexcept {
@@ -202,8 +226,11 @@ inline AffinityPolicy GetAffinityPolicy() noexcept {
     if (env[0] == 'l' || env[0] == 'L') {
         return AffinityPolicy::Local;
     }
+    if (env[0] == 'n' || env[0] == 'N' || env[0] == 'p' || env[0] == 'P') {
+        return AffinityPolicy::Numa;
+    }
     if (env[0] == '1' || ((env[0] == 'o' || env[0] == 'O') && (env[1] == 'n' || env[1] == 'N')) ||
-        env[0] == 's' || env[0] == 'S' || env[0] == 'c' || env[0] == 'C' || env[0] == 'n' || env[0] == 'N') {
+        env[0] == 's' || env[0] == 'S' || env[0] == 'c' || env[0] == 'C') {
         return AffinityPolicy::On;
     }
     return AffinityPolicy::Auto;
@@ -221,6 +248,8 @@ struct CpuTopology {
     std::vector<int> domainNumaIdx;
     std::vector<int> numaIds;
     std::vector<int> numaPhysCount;
+    std::vector<int> numaDist; // [ni * numNumaNodes + nj], default 10 (self) / 20 (other)
+    int maxNumaDist = 10;
     std::vector<int> cpuToNumaIdx;
     int totalAllowed = 1;
     int totalPhysCores = 1;
@@ -403,6 +432,26 @@ struct CpuTopology {
             }
             if (topo.numaPhysCount[ni] == 0) topo.numaPhysCount[ni] = 1;
         }
+
+        // Parse NUMA distance matrix from /sys/devices/system/node/node<id>/distance
+        topo.numaDist.assign((size_t)topo.numNumaNodes * (size_t)topo.numNumaNodes, 20);
+        for (int ni = 0; ni < topo.numNumaNodes; ++ni) {
+            topo.numaDist[(size_t)ni * (size_t)topo.numNumaNodes + (size_t)ni] = 10;
+            std::string dPath = "/sys/devices/system/node/node" + std::to_string(topo.numaIds[ni]) + "/distance";
+            FILE* fp = std::fopen(dPath.c_str(), "r");
+            if (!fp) continue;
+            std::vector<int> rowDists;
+            int dv = 0;
+            while (std::fscanf(fp, "%d", &dv) == 1) rowDists.push_back(dv);
+            std::fclose(fp);
+            for (int nj = 0; nj < topo.numNumaNodes; ++nj) {
+                int rawId = topo.numaIds[nj];
+                if (rawId >= 0 && rawId < (int)rowDists.size() && rowDists[rawId] > 0) {
+                    topo.numaDist[(size_t)ni * (size_t)topo.numNumaNodes + (size_t)nj] = rowDists[rawId];
+                    if (rowDists[rawId] > topo.maxNumaDist) topo.maxNumaDist = rowDists[rawId];
+                }
+            }
+        }
 #else
         int hc = (int)std::thread::hardware_concurrency();
         topo.totalAllowed = std::max(1, hc);
@@ -412,43 +461,173 @@ struct CpuTopology {
         topo.domainNumaIdx.push_back(0);
         topo.numaIds.push_back(0);
         topo.numaPhysCount.push_back(topo.totalPhysCores);
+        topo.numaDist.assign(1, 10);
+        topo.maxNumaDist = 10;
 #endif
         return topo;
     }
 
+    int numaDistance(int ni, int nj) const noexcept {
+        if (ni < 0 || ni >= numNumaNodes || nj < 0 || nj >= numNumaNodes) return 20;
+        const size_t idx = (size_t)ni * (size_t)numNumaNodes + (size_t)nj;
+        if (idx < numaDist.size()) return numaDist[idx];
+        return (ni == nj) ? 10 : 20;
+    }
+
+    // Order NUMA nodes by proximity to anchor node (keeps intra-socket NUMA pairs adjacent)
+    std::vector<int> orderedNumaIndices(int anchorNi) const {
+        std::vector<int> order(numNumaNodes);
+        for (int i = 0; i < numNumaNodes; ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            int da = numaDistance(anchorNi, a);
+            int db = numaDistance(anchorNi, b);
+            if (da != db) return da < db;
+            return a < b;
+        });
+        return order;
+    }
+
+    // Contiguous block assignment across domains (keeps adjacent tid, tid+1 in same NUMA/L3 domain)
+    static std::vector<int> assignContiguousWeighted(int T, const std::vector<int>& domList,
+                                                     const std::vector<double>& weights,
+                                                     const std::vector<int>& caps) {
+        const int K = (int)domList.size();
+        if (T <= 0 || K <= 0) return std::vector<int>(std::max(0, T), -1);
+        std::vector<int> counts(K, 0);
+        double wSum = 0.0;
+        for (int i = 0; i < K; ++i) wSum += std::max(0.0, weights[i]);
+        if (wSum <= 0.0) {
+            for (int i = 0; i < K; ++i) wSum += (double)std::max(1, caps[i]);
+        }
+        // Always give slot 0 to domList[0] (anchor / caller NUMA) when possible
+        int remaining = T;
+        if (remaining > 0 && caps[0] > 0) {
+            counts[0] = 1;
+            remaining--;
+        }
+        while (remaining > 0) {
+            int best = -1;
+            double bestScore = -1.0;
+            for (int i = 0; i < K; ++i) {
+                if (counts[i] >= caps[i]) continue;
+                double wi = (weights[i] > 0.0) ? weights[i] : 1e-6;
+                double score = wi / (double)(counts[i] + 1);
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = i;
+                }
+            }
+            if (best < 0) {
+                // Overflow capacities evenly if T > sum(caps)
+                int minIdx = 0;
+                for (int i = 1; i < K; ++i) {
+                    if (counts[i] < counts[minIdx]) minIdx = i;
+                }
+                counts[minIdx]++;
+            } else {
+                counts[best]++;
+            }
+            remaining--;
+        }
+        std::vector<int> assign;
+        assign.reserve(T);
+        for (int i = 0; i < K; ++i) {
+            for (int c = 0; c < counts[i]; ++c) assign.push_back(domList[i]);
+        }
+        return assign;
+    }
+
+    // Sample page NUMA residency of a large buffer using raw Linux SYS_move_pages (zero libnuma dependency)
+    bool sampleBufferNumaPages(const void* ptr, size_t nBytes, std::vector<int>& outCounts) const noexcept {
+        outCounts.assign(numNumaNodes, 0);
+#if defined(__linux__) && defined(SYS_move_pages)
+        if (!ptr || nBytes < 65536 || numNumaNodes <= 1) return false;
+        long ps = sysconf(_SC_PAGESIZE);
+        if (ps <= 0) ps = 4096;
+        const uintptr_t pageMask = ~((uintptr_t)ps - 1u);
+        constexpr int kSamples = 128;
+        void* pages[kSamples];
+        int status[kSamples];
+        const auto base = reinterpret_cast<uintptr_t>(ptr);
+        for (int i = 0; i < kSamples; ++i) {
+            size_t off = (size_t)(((double)i + 0.5) / (double)kSamples * (double)nBytes);
+            if (off >= nBytes) off = nBytes - 1;
+            pages[i] = reinterpret_cast<void*>((base + off) & pageMask);
+            status[i] = -1;
+        }
+        long rc = syscall(SYS_move_pages, 0, (unsigned long)kSamples, pages,
+                          static_cast<const int*>(nullptr), status, 0);
+        if (rc != 0) return false;
+        int valid = 0;
+        for (int i = 0; i < kSamples; ++i) {
+            int rawNid = status[i];
+            if (rawNid < 0) continue;
+            for (int ni = 0; ni < numNumaNodes; ++ni) {
+                if (numaIds[ni] == rawNid) {
+                    outCounts[ni]++;
+                    valid++;
+                    break;
+                }
+            }
+        }
+        return valid >= 16;
+#else
+        (void)ptr;
+        (void)nBytes;
+        return false;
+#endif
+    }
+
     // Build per-thread domain assignment; -1 indicates unconstrained (restore baseAllowedMask).
     // Indices [0 .. nL3Domains-1] select an L3 domain; [nL3Domains + ni] selects whole NUMA node ni.
-    std::vector<int> buildDomainAssignment(int T) const {
+    std::vector<int> buildAdaptiveDomainAssignment(int T, const void* factorValues = nullptr,
+                                                   size_t factorBytes = 0) const {
         if (T <= 0) return {};
         const AffinityPolicy pol = GetAffinityPolicy();
         if (pol == AffinityPolicy::Off || (nL3Domains <= 1 && numNumaNodes <= 1)) {
             return std::vector<int>(T, -1);
         }
 
-        auto spreadOverDoms = [&](const std::vector<int>& domList) -> std::vector<int> {
-            std::vector<int> assign;
-            assign.reserve(T);
-            std::vector<int> used(domList.size(), 0);
-            for (int t = 0; t < T; ++t) {
-                int bestIdx = 0;
-                double bestRatio = 1e30;
-                for (size_t i = 0; i < domList.size(); ++i) {
-                    int d = domList[i];
-                    double ratio = (double)used[i] / (double)std::max(1, domainPhysCount[d]);
-                    if (ratio < bestRatio) {
-                        bestRatio = ratio;
-                        bestIdx = (int)i;
-                    }
-                }
-                assign.push_back(domList[bestIdx]);
-                used[bestIdx]++;
-            }
-            return assign;
-        };
+        const int anchorNi = callerNumaIdx();
 
         if (pol == AffinityPolicy::Local) {
-            int ni = callerNumaIdx();
-            return std::vector<int>(T, nL3Domains + ni);
+            return std::vector<int>(T, nL3Domains + anchorNi);
+        }
+
+        // Helper: contiguous socket-ordered assignment across a NUMA subset
+        auto buildNumaContiguous = [&](const std::vector<int>& numaList,
+                                       const std::vector<double>& weights) -> std::vector<int> {
+            std::vector<int> doms;
+            std::vector<int> caps;
+            doms.reserve(numaList.size());
+            caps.reserve(numaList.size());
+            for (int ni : numaList) {
+                doms.push_back(nL3Domains + ni);
+                caps.push_back(std::max(1, numaPhysCount[ni]));
+            }
+            return assignContiguousWeighted(T, doms, weights, caps);
+        };
+
+        auto buildPageWeightedNuma = [&]() -> std::vector<int> {
+            std::vector<int> order = orderedNumaIndices(anchorNi);
+            std::vector<int> pageCounts;
+            std::vector<double> weights(order.size(), 1.0);
+            if (sampleBufferNumaPages(factorValues, factorBytes, pageCounts)) {
+                int totalPages = 0;
+                for (int c : pageCounts) totalPages += c;
+                if (totalPages > 0) {
+                    for (size_t i = 0; i < order.size(); ++i) {
+                        double frac = (double)pageCounts[order[i]] / (double)totalPages;
+                        // Blend 85% measured page distribution + 15% uniform floor for active controllers
+                        weights[i] = (frac >= 0.05) ? (0.85 * frac + 0.15 / (double)order.size()) : 0.02;
+                    }
+                }
+            }
+            return buildNumaContiguous(order, weights);
+        };
+
+        if (pol == AffinityPolicy::Numa && numNumaNodes > 1) {
+            return buildPageWeightedNuma();
         }
 
         if (pol == AffinityPolicy::Auto) {
@@ -456,23 +635,56 @@ struct CpuTopology {
             if (totalAllowed <= T) {
                 return std::vector<int>(T, -1);
             }
-            // On multi-NUMA systems, Factorize() allocates factor pages across all NUMA nodes via unpinned OpenMP,
-            // so pinning backsolve to a single NUMA node halves/quarters aggregate DRAM bandwidth and L3 cache.
-            // Leave multi-NUMA unconstrained so all memory controllers stay active.
             if (numNumaNodes > 1) {
+                // Hierarchical multi-NUMA (e.g. 2-socket x 2-die 4-NUMA ARM64 where intra-socket dist=12,
+                // cross-socket dist=35..40): deterministic socket/page-aware contiguous placement eliminates
+                // cross-socket OS migration jitter and 8-thread remote-barrier overhead.
+                // Uniform 2-NUMA (e.g. 2-socket Intel Xeon, dist=20): leave unconstrained (proven optimal).
+                if (numNumaNodes >= 4 && maxNumaDist >= 25) {
+                    std::vector<int> localSocketNodes;
+                    int localSocketCores = 0;
+                    for (int ni : orderedNumaIndices(anchorNi)) {
+                        if (numaDistance(anchorNi, ni) <= 16) {
+                            localSocketNodes.push_back(ni);
+                            localSocketCores += numaPhysCount[ni];
+                        }
+                    }
+                    const bool smallFactor = (factorBytes > 0 && factorBytes < 256ULL * 1024ULL * 1024ULL);
+                    if (!localSocketNodes.empty() && T <= localSocketCores && (T <= 8 || smallFactor)) {
+                        std::vector<double> eq(localSocketNodes.size(), 1.0);
+                        return buildNumaContiguous(localSocketNodes, eq);
+                    }
+                    return buildPageWeightedNuma();
+                }
                 return std::vector<int>(T, -1);
             }
             // Single-NUMA UMA:
             // On high-thread full-chip runs (T > totalPhysCores / 2), leaving OS unconstrained is 2%~4.5% faster.
-            // On partial-chip runs (e.g. T=8 on 32C 4-CCD EPYC), spread across L3 domains for aggregate L3 bandwidth.
+            // On partial-chip runs (e.g. T=8 on 32C 4-CCD EPYC), spread contiguously across L3 domains.
             if (T > totalPhysCores / 2) {
                 return std::vector<int>(T, -1);
             }
         }
 
+        // Contiguous L3/NUMA spread (AffinityPolicy::On or UMA partial-chip Auto)
+        if (numNumaNodes > 1) {
+            std::vector<int> order = orderedNumaIndices(anchorNi);
+            std::vector<double> eq(order.size(), 1.0);
+            return buildNumaContiguous(order, eq);
+        }
         std::vector<int> allDoms(nL3Domains);
-        for (int d = 0; d < nL3Domains; ++d) allDoms[d] = d;
-        return spreadOverDoms(allDoms);
+        std::vector<double> w(nL3Domains, 1.0);
+        std::vector<int> caps(nL3Domains, 1);
+        for (int d = 0; d < nL3Domains; ++d) {
+            allDoms[d] = d;
+            caps[d] = std::max(1, domainPhysCount[d]);
+            w[d] = (double)caps[d];
+        }
+        return assignContiguousWeighted(T, allDoms, w, caps);
+    }
+
+    std::vector<int> buildDomainAssignment(int T) const {
+        return buildAdaptiveDomainAssignment(T, nullptr, 0);
     }
 
     // Adaptive per-thread topPriv capacity (doubles) scaled to active L3 cache budget
@@ -480,7 +692,7 @@ struct CpuTopology {
         size_t totalL3 = l3DomainBytes * (size_t)std::max(1, nL3Domains);
         size_t perThreadBytes = totalL3 / (size_t)std::max(1, 2 * T);
         size_t doubles = perThreadBytes / sizeof(double);
-        return std::clamp<size_t>(doubles, 65536ULL, 262144ULL);
+        return std::clamp<size_t>(doubles, 65536ULL, 524288ULL);
     }
 };
 
@@ -513,7 +725,7 @@ struct alignas(64) SpinBarrier {
         } else {
             int spins = 0;
             while (phase.load(std::memory_order_acquire) != nextPhase) {
-                if (++spins < 4096) {
+                if (++spins < kBarrierSpinLimit) {
                     CpuSpinPause();
                 } else {
                     std::this_thread::yield();
@@ -556,7 +768,7 @@ private:
             uint64_t g = self->reqGen.load(std::memory_order_acquire);
             if (g == myGen) {
                 bool woke = false;
-                for (int spin = 0; spin < 32000; ++spin) {
+                for (int spin = 0; spin < kPoolIdleSpinLimit; ++spin) {
                     CpuSpinPause();
                     g = self->reqGen.load(std::memory_order_acquire);
                     if (g != myGen || stop_.load(std::memory_order_relaxed)) {
@@ -665,7 +877,7 @@ public:
             Worker* w = workers_[wIdx].get();
             int spins = 0;
             while (w->ackGen.load(std::memory_order_acquire) != nextGen) {
-                if (++spins < 4096) {
+                if (++spins < kBarrierSpinLimit) {
                     CpuSpinPause();
                 } else {
                     std::this_thread::yield();

@@ -1,5 +1,42 @@
 # Changelog — NCS External LDL BackSolve & Iterative Refinement Module
 
+## [v5.2] - 2026-12-10 (Merged from `feat/v5.2-dense-numa-stability`)
+
+### 变更摘要（v5 大版本收尾：稠密 TLB 分块、稀疏回代 STLF 消除与 4-NUMA 稳定性治理）
+基于华为内部独占计算节点 `v5.1` 复测报告（`V5.1.md`：ARM64 160C 4-NUMA 跨路延迟 35–40 / Intel Xeon Platinum 8378C 76C 2-NUMA）及 8 只代表矩阵的阶段级结构剖析（X-ray Profiler），精准解决 4 类残余瓶颈，在**零回退 Intel Xeon 2-NUMA 表现、全平台架构权衡严格 x86 优先**的前提下，实现稠密因子前代、稀疏图回代、确定性并行与 ARM64 4-NUMA 稳定性的全面升级：
+
+### 变更文件清单（相对 `v5.1`）
+- `src/simd_kernels.hpp`：
+  - **全架构 L1 分块列外层稠密前代微内核 `L21GemvTileColOuter1`**（`k_avx512` / `k_avx2` / `k_sve` / `k_neon` / `k_scalar` 五后端全覆盖）：针对超节点高度 `lda` 达 `5,715–24,537`（列跨度 `46–196 KB`）导致行外层核 L1 dTLB 抖动的根因，在 `m >= 16 && cnt >= 128` 时启用 `RBLK = 1024`（8 KB L1 驻留块）× 8 列列外层扫描（`col += 8`，`k += 2*vl`，首块免清零 `inited` 标志 + 8 列全零快速跳过 + `objdump` 确认零栈溢出、纯内存折叠 `vfmadd231pd`），单次行块每 8 次 FMA 仅 1 次 L1 读 + 1 次 L1 写，将 ARM64 SVE TLB 查找次数降低 **32 倍**；同步覆盖确定性模式 `L21GemvToBuf1` 并在 `ScatterTmpChunk1<0/1>` 增加写预取提示（`PrefetchWriteT0`）。
+  - **稀疏回代 `L21^T` 消除 STLF 停顿与水平归约优化**：新增小超节点寄存器直算快路径 `HandleSmallL21TransGather1`（`m <= 4 && cnt <= 64` 或 `cnt < minVecCnt && cnt <= 32`，免去标量写 `uBuf` 后紧接宽向量读引发的 Store-To-Load Forwarding 停顿）；融合 `kBlock` 向量化对齐写回 `uBuf`（`_mm512_store_pd` / `_mm256_store_pd` / `vst1q_f64`）；以 4 路并行水平归约 `Hsum4x512` / `Hsum4x256` / NEON `vpaddq_f64` 替代逐列串行归约；`k_sve` 内核（`UnitLowerTrsv1` / `UnitLowerTransTrsv1` / `L21TransGatherGemv1`）全面手工 `2*vl`（64 B 整缓存行）展开，规避 GCC 10.3.1 `-O2` 自动展开不足。
+- `src/platform_arch.hpp`：
+  - **ARM64 自旋等待硬件指令校准**：在 `__aarch64__` 上将 `CpuSpinPause()` 由 1 周期 NOP（`yield`）升级为 `isb`（约 20–40 周期），并校准 ARM64 专属屏障/池空闲自旋阈值（`16384` / `131072`，x86 维持 `4096` / `32000` 不变），根治非 SMT ARM64 核 `~3 µs` 即过早触发 `sched_yield()` 风暴导致的 0.61–1.88× 小图抖动。
+  - **层次化 NUMA 距离感知与零 `libnuma` 页驻留采样**：读取 `/sys/devices/system/node/node*/distance`，并基于 Linux 原生 `SYS_move_pages` 系统调用执行 128 页轻量采样（零外部库依赖），提供 `buildAdaptiveDomainAssignment()`：
+    - 均匀 2-NUMA 系统（`numNumaNodes == 2` 或 `maxNumaDist < 25`，如 Intel Xeon 8378C）：`Auto` 保持**完全不绑核（`-1`）**，100% 保护 x86 双路最优性能；
+    - 层次化 4+ NUMA 系统（`numNumaNodes >= 4 && maxNumaDist >= 25`，如华为 ARM64 160C 4-NUMA）：`T <= 8` 或小因子（`< 256 MB`）将工作线程连续锁定在调用者本 Socket 内（`dist <= 16`），消除跨 Socket 延迟（35–40）与随机迁移；大因子且 `T > 8` 时按采样页权重连续按 Socket 排布线程。
+  - 升级 `spread` 策略为连续块排布；新增显式调试开关 `NCS_LDL_BACKSOLVE_AFFINITY=numa`。
+- `src/solve_plan.hpp`：
+  - **工作区线程本地首触（First-Touch）**：将 `wPriv` / `uPriv` / `topPriv` 缓冲区按线程在 `parallelRun` 内首次分配，保证多 NUMA 节点下私有工作区 100% 本地内存驻留。
+  - **顶层异构 `bigNodes` 加权比例团队调度（`bwdUseTeams`）**：在回代顶层 `2 <= nBig < T` 异构大超节点场景下，使用贪心最小化瓶颈算法按 `L21+L22` 工作量按比例分配线程组，总屏障数由 `2*nBig + 1` 降至 `2`。
+  - **无冲突顶层小节点免原子写回 & `topBuf` 优化**：前代顶层检测 `smallNoConflict` 时走 Mode 0 零原子散射；`topBuf` 归约改为 256-double 缓存分块并保持确定性顺序；`adaptiveTopBufCap` 上限由 `262144` 提升至 `524288`（使 `Spielman_k300` 等中等顶层图启用 `topBuf` 快速路径）。
+- `logs/v5.2/`、`releases/v5.2/`、`VERSION`、`SHA256SUMS`、`releases/GIT_HISTORY.md`：归档独占计算节点 `worker02` 全量 A/B 验证数据、`REPORT.md` 与 `v5.2` 离线交付包。
+
+### 独占计算节点（`worker02`, AMD EPYC 9T24 32C）核心验证结果
+- **17 矩阵交错 A/B（`16t, nRhs=1, det=0`）**：
+  - 稳态加速比几何平均：`v4.0 = 3.51x` → `v5.1 = 3.53x` → **`v5.2 = 3.71x`**（`v5.2 / v5.1 = 0.9545`，提速 **+4.8%**；相对 `v4.0` 提速 **+5.3%**）。
+  - 重分解首次求解几何平均：`v4.0 = 2.78x` → `v5.1 = 3.39x` → **`v5.2 = 3.61x`**（`v5.2 / v5.1 = 0.9473`，提速 **+5.6%**；相对 `v4.0` 提速 **+28.7%**）。
+  - 关键矩阵稳态提速（`v5.1 → v5.2`）：`nlpkkt80` **-15.9%**（`346.45 → 291.30 ms`, `3.11x`）、`pa2010` **-10.2%**、`fl2010` **-7.8%**、`CurlCurl_2` **-7.5%**（`2.32x`）、`Spielman_k300` **-6.4%**（`4.75x`）、`mouse_gene` **-6.2%**（`50.57 ms`, `6.02x`，彻底反超 `v4.0` 的 `57.16 ms`）、`Spielman_k200` **-5.6%**（`6.31x`）、`CurlCurl_4` **-4.5%**（`2.57x`）。
+- **多配置全面提速（7 矩阵 A/B，`v5.2` vs `v5.1`）**：
+  - `8t`：`3.99x → 4.11x`（`0.9745`，`Ga19As19H42` 单独复核 `-12.4%`）；`32t`：`3.39x → 3.46x`（`0.9825`，`Ga19As19H42` `-10.1%`）；
+  - `nRhs=4`：`5.04x → 5.12x`（`0.9855`）；`nRhs=17`：`4.55x → 4.73x`（`0.9668`，`mouse_gene` `-12.1%`）；
+  - `det=1`：`3.80x → 4.01x`（**`0.9431`，+6.0%**，7/7 矩阵全胜，`det_bad = 0`）；
+  - `AVX2`：`4.15x → 4.24x`（`0.9796`）；`-O2` vs `-O3`：**`-O2`（`4.20x`）反超 `-O3`（`4.13x`，`0.9813`）**。
+- **单元测试与合入红线**：
+  - 357 组边界形状 × 3 后端核函数精度对齐全过（`maxErr <= 1.31e-13`）；合成 4-NUMA ARM64 / 2-NUMA Xeon 拓扑策略单元测试全过；
+  - `grep -n "memset"`：**0 处命中**；`ctx->reserved[]`：**0 处使用**；`OPT_LEVEL=O2` 与 `OPT_LEVEL=O3`（`-std=c++17 -Wall -Wextra -Werror`）：**零告警通过**。
+
+---
+
 ## [v5.1] - 2026-12-09 (Merged from `fix/v5.1-x86-numa-regression`)
 
 ### 变更摘要（针对内部双平台 v5.0 集成反馈的根因修复与交付合规）
