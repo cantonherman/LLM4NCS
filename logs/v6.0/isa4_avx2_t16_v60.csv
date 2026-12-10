@@ -1,0 +1,5 @@
+name,n,nnz_upper,threads,nrhs,det,native_steady_ms,ext_steady_ms,speedup_steady,native_refac1_ms,ext_refac1_ms,speedup_refac1,native_relres,ext_relres,det_bit_exact
+boyd2,466316,890091,16,1,0,24.335,8.196,2.97,24.372,6.800,3.58,6.77e-07,6.46e-07,1
+CurlCurl_2,806529,4864159,16,1,0,129.868,53.178,2.44,128.814,54.110,2.38,4.60e-07,4.36e-07,1
+Ga19As19H42,133123,4508981,16,1,0,445.641,99.318,4.49,445.087,99.916,4.45,5.63e-15,7.39e-15,1
+nlpkkt80,1062400,14883536,16,1,0,908.701,290.659,3.13,907.398,291.065,3.12,2.13e-15,3.30e-15,1

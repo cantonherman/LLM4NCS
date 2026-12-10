@@ -34,6 +34,8 @@ CORE_FILES=(
     src/platform_arch.hpp
     src/simd_kernels.hpp
     src/solve_plan.hpp
+    src/iter_refine.hpp
+    include/NcsLdlExtRefine.h
     src/ncs_ext_backsolve.cpp
     src/exports.map
     build.sh

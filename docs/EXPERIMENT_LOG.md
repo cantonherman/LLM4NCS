@@ -151,3 +151,38 @@
 - **核函数边界数值对齐**：覆盖 357 组 `(m, cnt)` 形状 × 3 后端（`avx512` / `avx2` / `scalar`），`maxErr`：`scatter = 3.77e-15`、`toBuf = 7.11e-15`、`trans = 1.31e-13`，全部 `[PASS]`。
 - **多 NUMA 拓扑策略单元测试**：合成 4-NUMA ARM64（跨路距离 35–40）、2-NUMA Xeon（距离 20）及页权重连续分配用例，全部 `[PASS]`。
 - **合入红线校验**：0 `std::memset`、0 `ctx->reserved[]`、`-std=c++17 -O2/-O3 -Wall -Wextra -Werror` 零告警；`objdump` 确认 `k_avx512::L21GemvTileColOuter1` 零栈溢出；归档离线交付包 `releases/v5.2/` 与标签 `v5.2`。
+---
+
+## [v6.0] 2026-12-10 — 单右端项数据流调度创新与回代-迭代精化子树级流水重叠实验日志
+
+### 1. 9 矩阵单右端项 X-ray 深度剖析（架构立项实证）
+在 `master` 对 9 只代表矩阵（`ca2010`、`ecology1`、`cond-mat-2005`、`boyd2`、`mouse_gene`、`CurlCurl_2`、`Ga19As19H42`、`Spielman_k300`、`nlpkkt80`）开展 `T=1..32` 分阶段耗时、屏障数、`aboveParent` 占比、分隔定理边审计、SpMV 耗时与 FP32 影子因子数值可行性剖析，确立五大实证规律：
+1. **顶树崩塌 vs 底树扩展**：`T=16→32` 时 `botF + botB` 稳定加速 `9%–69%`，但 `topF + topB` 因 **86–1,010 次全局屏障**与 `AtomicSubDouble` CAS 风暴反增 `29%–47%`（`Spielman_k300` 甚至出现无原子 `det=1` 反超 `det=0` 8–16 ms）。
+2. **`aboveParent` 占 `87.9%–99.0%`**：在 `topL21` 更新中，落在父节点之上的行占绝对主体（`cond-mat-2005 99.0%`、`Ga19As19H42 98.5%`、`nlpkkt80/mouse_gene 97.1%`、`CurlCurl_2 95.5%`、`boyd2 94.3%`、`Spielman_k300 90.7%`），落在父节点内的行仅 `1%–12%`——直接支撑前代 Priority-Split 与回代 Double-Buffered 前瞻重叠。
+3. **消元树分隔定理 9/9 零跨树边**：置换矩阵 $P A P^T$ 中不同底子树间 `crossSubtreeEdges == 0`，底树独自覆盖 `71.5%–98.0%` 的原矩阵非零元（`ecology1 98.0%`、`ca2010 97.0%`、`Spielman_k300 95.7%`、`CurlCurl_2 91.9%`、`nlpkkt80 86.3%`、`boyd2 71.5%`）。
+4. **`mouse_gene` 原子 SpMV 风暴**：`ComputeFusedResidualAndBerr` 耗时 `90.53 ms`（达回代本身的 `164.5%`），根因是 `n=45,101` 稠密图触发 2,900 万次 `AtomicAddDouble` CAS 冲突。
+5. **数据驱动否决 FP32 影子因子路线**：直接转 FP32 在扰动不定因子上触发大量溢出/下溢（`ca2010` 65 溢出 / 72.9 万下溢、`cond-mat-2005` 32 溢出 / 75.0 万下溢），导致 `ecology1`/`CurlCurl_2`/`Spielman_k300` 残差劣化且转换耗时 100–3500 ms（超过 1–10 次完整求解），因此 `v6.0` 果断放弃该路线。
+
+### 2. 迭代消融与关键微架构发现
+- **发现 1（停泊线程必须真休眠，严禁热自旋）**：`v6.0-inc1` 初版让 `tid >= Ttop` 在 `SpinBarrier` 热自旋导致 `Ga19As19H42`/`mouse_gene` 在 `T=16` 劣化 10–20 ms（抢占睿频与核时间片）；升级为 `HybridGate`（1024 次自旋后进入 `cv.wait` 零 CPU 休眠 + ARM64 `seq_cst` Dekker 护栏）并设定 `T <= halfCores` 保持 `Ttop = T` 后彻底消除。
+- **发现 2（`T=32` 胖顶树 SMT 同核碰撞与 Roofline L3 域不变量）**：初版 `worker02`/`worker03` 独占基准显示 `T=32` 下薄顶树大涨 `+14%–+36%`，但三大胖顶树（`mouse_gene 82.98ms`、`Ga19As19H42 152.15ms`、`CurlCurl_2 85.39ms`）劣化且首解明显快于稳态。在 `worker01` 执行 `TOP_THREADS × AFFINITY` 消融一锤定音：
+  - `mouse_gene T=32`：`v5.2 = 49.43ms` → `v6.0 def = 82.98ms` → **`v6.0 aff=on + Ttop=32 = 47.39ms`**（快于 `T=16`）；
+  - `Ga19As19H42 T=32`：`v5.2 = 112.58ms` → `v6.0 def = 152.15ms` → **`v6.0 aff=on + Ttop=32 = 106.17ms`**（`+6.0%`）；
+  - `CurlCurl_2 T=32`：`v5.2 = 72.86ms` → `v6.0 def = 85.39ms` → **`v6.0 aff=on + Ttop=32 = 53.60ms`**（`+35.9%`）。
+  - **抽象成通用硬件不变量**：单 NUMA 在 `T <= totalPhysCores` 时全物理核跨 L3 域连续排布（避免 `tid == 0` 关键路径与工作线程 SMT 同核碰撞），且 `recommendedTopThreads` 依据 `avgWorkPerLevel = topWork / nTopLevels` 与 `L3_domain / 4` 自动决策（`>= L3/4` 满核跨全 CCD，` < L3/4` 收缩至单 CCD 8 核 + `HybridGate`）。该不变量不改变 2-NUMA Xeon 与 4-NUMA ARM64 既有最优策略。
+
+### 3. 3 节点独占计算节点全量 A/B 验证（`worker01/02/03`, AMD EPYC 9T24 32C, Slurm `--exclusive`）
+- **原始归档**：`logs/v6.0/core19_t16_{v52,v60_o3,v60_o2}.csv`、`logs/v6.0/scale9_t{8,16,32}_d{0,1}_{v52,v60}.csv`、`logs/v6.0/mrhs6_t16_n4_{v52,v60}.csv`、`logs/v6.0/isa4_avx2_t16_{v52,v60}.csv`、`logs/v6.0/ir10_ab.csv`。
+- **纯回代总结**：
+  - `CORE-19 T=16 det=0`：`v5.2 = 3.768x` → **`v6.0 (-O3) = 3.850x`**（**`+2.25%`**, `10W/6T/3L`：`Cube_Coup_dt6 +21.1%`、`nlpkkt80 +17.2%`、`boyd2 +16.2%`、`Spielman_k300 +9.3%`、`Long_Coup_dt0 +7.0%`）；`-O2 = 3.727x`。
+  - `SCALE-9 T=8 det=0`：`3.879x → 4.036x`（**`+3.83%`**, `4W/4T/1L`）。
+  - `SCALE-9 T=32 det=0`：`3.226x → 3.621x`（**`+12.30%`**, `7W/0T/2L`, `refac1 +11.6%`）。
+  - `SCALE-9 T=32 det=1`（9/9 位级对齐）：`2.821x → 3.347x`（**`+18.91%`**, `7W/1T/1L`, `refac1 +12.9%`）。
+  - `AVX2-4 T=16`：`3.117x → 3.177x`（**`+1.86%`**, `2W/2T/0L` 零回退）；`MRHS-6 nRhs=4`：`4.986x → 4.935x`（保持稳健）。
+- **统一求解 + 迭代精化总结（10 矩阵 `steps=2`，`NatIR` vs `v5.2 IR` vs `v6.0 Pipelined IR`）**：
+  - `T=8  det=0`：**`5.225x`** vs NatIR / **`1.234x (+23.41%)`** vs `v5.2 IR`；
+  - `T=16 det=0`：**`5.690x`** vs NatIR / **`1.234x (+23.40%)`** vs `v5.2 IR`（**10/10 全胜**）；
+  - `T=16 det=1`（10/10 位级对齐）：**`5.859x`** vs NatIR / **`1.497x (+49.68%)`** vs `v5.2 IR`（**10/10 全胜**）；
+  - `T=32 det=0`：**`5.968x`** vs NatIR / **`1.754x (+75.44%)`** vs `v5.2 IR`（**10/10 全胜**）；
+  - `T=32 det=1`（10/10 位级对齐）：**`5.254x`** vs NatIR / **`1.994x (+99.41%)`** vs `v5.2 IR`（**10/10 全胜**）。
+- **测试与合规**：`tests/test_v6_unit_ir.cpp` 在 `auto`/`avx2`/`scalar` 下全部 0 失败（含 9 矩阵步1/2 强制发散位级回滚、`ctx->hasMatrix` 3.7.3 钩子）；0 `memset`、0 `ctx->reserved[]`、`-std=c++17 -O2/-O3 -Wall -Wextra -Werror` 零告警；全部计算节点 `worker01/02/03` 已确认关停（`drained`）。
