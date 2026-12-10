@@ -92,6 +92,13 @@ inline bool VerboseLogEnabled() noexcept {
     return env && *env && env[0] != '0' && env[0] != 'f' && env[0] != 'F';
 }
 
+inline int EnvTopThreadsOverride() noexcept {
+    const char* env = GetEnvWithFallback("NCS_LDL_BACKSOLVE_TOP_THREADS", nullptr);
+    if (!env || !*env) return 0;
+    int v = std::atoi(env);
+    return (v > 0) ? v : 0;
+}
+
 // ============================================================================
 // 64-Byte Cache-Line Aligned Buffer (Portable POSIX / C11 Allocation)
 // ============================================================================
@@ -578,6 +585,90 @@ struct CpuTopology {
 #endif
     }
 
+    // Batch-query physical NUMA node indices for arbitrary addresses (for NUMA Owner-Computes scheduling)
+    bool queryAddressesNumaNodes(const std::vector<const void*>& addrs,
+                                 std::vector<int>& outNumaIdx) const noexcept {
+        outNumaIdx.assign(addrs.size(), -1);
+#if defined(__linux__) && defined(SYS_move_pages)
+        if (addrs.empty() || numNumaNodes <= 1) return false;
+        long ps = sysconf(_SC_PAGESIZE);
+        if (ps <= 0) ps = 4096;
+        const uintptr_t pageMask = ~((uintptr_t)ps - 1u);
+        constexpr size_t kBatch = 256;
+        void* pages[kBatch];
+        int status[kBatch];
+        size_t valid = 0;
+        for (size_t off = 0; off < addrs.size(); off += kBatch) {
+            const size_t cnt = std::min(kBatch, addrs.size() - off);
+            for (size_t i = 0; i < cnt; ++i) {
+                const auto base = reinterpret_cast<uintptr_t>(addrs[off + i]);
+                pages[i] = reinterpret_cast<void*>(base & pageMask);
+                status[i] = -1;
+            }
+            long rc = syscall(SYS_move_pages, 0, (unsigned long)cnt, pages,
+                              static_cast<const int*>(nullptr), status, 0);
+            if (rc != 0) return false;
+            for (size_t i = 0; i < cnt; ++i) {
+                const int rawNid = status[i];
+                if (rawNid < 0) continue;
+                for (int ni = 0; ni < numNumaNodes; ++ni) {
+                    if (numaIds[ni] == rawNid) {
+                        outNumaIdx[off + i] = ni;
+                        valid++;
+                        break;
+                    }
+                }
+            }
+        }
+        return valid > 0;
+#else
+        (void)addrs;
+        return false;
+#endif
+    }
+
+    int domainToNumaIdx(int dom) const noexcept {
+        if (dom < 0) return -1;
+        if (dom < nL3Domains) {
+            return (dom < (int)domainNumaIdx.size()) ? domainNumaIdx[dom] : 0;
+        }
+        const int ni = dom - nL3Domains;
+        return (ni >= 0 && ni < numNumaNodes) ? ni : -1;
+    }
+
+    // Phase-adaptive elastic thread budget for Top Tree (single-RHS):
+    // Keeps full T when T <= per-NUMA bandwidth saturation (half physical cores on 1-NUMA,
+    // 16*numNumaNodes on multi-NUMA). On full-socket single-NUMA runs (T > halfCores),
+    // uses a roofline L3-domain invariant (avgWorkPerLevel vs half of one L3 domain):
+    //   - Bandwidth-bound fat TopTrees (>= L3/2 per level): keep full T across all L3 domains.
+    //   - Latency-bound thin TopTrees (< L3/2 per level): collapse onto 1 L3 domain (ccdCores)
+    //     and cleanly park excess threads via HybridGate to eliminate cross-CCD barrier storms.
+    int recommendedTopThreads(int T, int64_t topWork, int nTopLevels, int /*nBigLevels*/) const noexcept {
+        if (T <= 1) return 1;
+        const int ov = EnvTopThreadsOverride();
+        if (ov > 0) return std::clamp(ov, 1, T);
+
+        if (numNumaNodes <= 1) {
+            const int halfCores = std::max(8, totalPhysCores / 2);
+            if (T <= halfCores) return T;
+            const int64_t avgWorkPerLevel = topWork / (int64_t)std::max(1, nTopLevels);
+            const int64_t l3Doubles = (int64_t)(l3DomainBytes / sizeof(double));
+            const int64_t bwThreshold = std::max<int64_t>(500000LL, l3Doubles / 4);
+            if (avgWorkPerLevel >= bwThreshold) {
+                return std::min(T, totalPhysCores);
+            }
+            const int ccdCores = (!domainPhysCount.empty() && domainPhysCount[0] > 0)
+                                     ? std::clamp(domainPhysCount[0], 8, halfCores)
+                                     : 8;
+            return std::min(T, ccdCores);
+        }
+
+        const int perNuma = std::min(16, std::max(8, totalPhysCores / (2 * numNumaNodes)));
+        const int hwCap = perNuma * numNumaNodes;
+        if (T <= hwCap) return T;
+        return std::clamp(hwCap, 1, T);
+    }
+
     // Build per-thread domain assignment; -1 indicates unconstrained (restore baseAllowedMask).
     // Indices [0 .. nL3Domains-1] select an L3 domain; [nL3Domains + ni] selects whole NUMA node ni.
     std::vector<int> buildAdaptiveDomainAssignment(int T, const void* factorValues = nullptr,
@@ -659,9 +750,11 @@ struct CpuTopology {
                 return std::vector<int>(T, -1);
             }
             // Single-NUMA UMA:
-            // On high-thread full-chip runs (T > totalPhysCores / 2), leaving OS unconstrained is 2%~4.5% faster.
-            // On partial-chip runs (e.g. T=8 on 32C 4-CCD EPYC), spread contiguously across L3 domains.
-            if (T > totalPhysCores / 2) {
+            // Spread contiguously across L3 domains up to all physical cores (T <= totalPhysCores)
+            // so T=32 on multi-CCD EPYC gets 1 thread/physical core across all CCDs (zero SMT stacking
+            // on critical-path tid==0, and 1-CCD L3 locality when Ttop == ccdCores).
+            // Only leave OS unconstrained when oversubscribing SMT threads (T > totalPhysCores).
+            if (T > totalPhysCores) {
                 return std::vector<int>(T, -1);
             }
         }
@@ -733,6 +826,125 @@ struct alignas(64) SpinBarrier {
                 }
             }
         }
+    }
+};
+
+// Hybrid Spin-Then-Park Gate for Asymmetric Thread Budgets (T_top < T):
+// Active tid < Ttop threads synchronize cleanly and open the gate; excess tid >= Ttop threads
+// spin briefly for sub-50us top trees then truly sleep on a condition_variable (0% CPU, full turbo boost).
+struct alignas(64) HybridGate {
+    std::atomic<int> arrived{0};
+    std::atomic<int> gen{0};
+    std::atomic<int> waiters{0};
+    std::mutex mtx;
+    std::condition_variable cv;
+
+    int snapshotGen() const noexcept {
+        return gen.load(std::memory_order_relaxed);
+    }
+
+    void resetArrived() noexcept {
+        arrived.store(0, std::memory_order_relaxed);
+    }
+
+    inline void arriveAndOpen(int activeCount, int& localGen) noexcept {
+        const int nextGen = localGen + 1;
+        localGen = nextGen;
+        if (activeCount <= 1 || arrived.fetch_add(1, std::memory_order_acq_rel) == activeCount - 1) {
+            arrived.store(0, std::memory_order_relaxed);
+            gen.store(nextGen, std::memory_order_seq_cst);
+            if (waiters.load(std::memory_order_seq_cst) > 0) {
+                std::lock_guard<std::mutex> lk(mtx);
+                cv.notify_all();
+            }
+        } else {
+            int spins = 0;
+            while (gen.load(std::memory_order_acquire) != nextGen) {
+                if (++spins < kBarrierSpinLimit) {
+                    CpuSpinPause();
+                } else {
+                    std::this_thread::yield();
+                    spins = 0;
+                }
+            }
+        }
+    }
+
+    inline void waitParked(int& localGen) noexcept {
+        const int nextGen = localGen + 1;
+        localGen = nextGen;
+        for (int s = 0; s < 1024; ++s) {
+            if (gen.load(std::memory_order_acquire) == nextGen) return;
+            CpuSpinPause();
+        }
+        waiters.fetch_add(1, std::memory_order_seq_cst);
+        if (gen.load(std::memory_order_seq_cst) != nextGen) {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv.wait(lk, [&]() { return gen.load(std::memory_order_acquire) == nextGen; });
+        }
+        waiters.fetch_sub(1, std::memory_order_relaxed);
+    }
+};
+
+// Cache-line-isolated work-stealing deque (LIFO local pop for cache locality, FIFO steal for largest subtrees)
+struct alignas(64) WorkDeque {
+    std::atomic<int> approxSize{0};
+    std::atomic<int> lockFlag{0};
+    std::vector<int32_t> buf;
+    size_t head = 0;
+
+    inline void acquireLock() noexcept {
+        while (lockFlag.exchange(1, std::memory_order_acquire) != 0) {
+            while (lockFlag.load(std::memory_order_relaxed) != 0) {
+                CpuSpinPause();
+            }
+        }
+    }
+    inline void releaseLock() noexcept {
+        lockFlag.store(0, std::memory_order_release);
+    }
+    void clear() {
+        buf.clear();
+        head = 0;
+        approxSize.store(0, std::memory_order_relaxed);
+        lockFlag.store(0, std::memory_order_relaxed);
+    }
+    inline void pushBack(int32_t v) {
+        acquireLock();
+        if (head > 0 && head == buf.size()) {
+            buf.clear();
+            head = 0;
+        }
+        buf.push_back(v);
+        approxSize.store((int)(buf.size() - head), std::memory_order_relaxed);
+        releaseLock();
+    }
+    inline bool popBack(int32_t& out) noexcept {
+        if (approxSize.load(std::memory_order_relaxed) <= 0) return false;
+        acquireLock();
+        if (head >= buf.size()) {
+            approxSize.store(0, std::memory_order_relaxed);
+            releaseLock();
+            return false;
+        }
+        out = buf.back();
+        buf.pop_back();
+        approxSize.store((int)(buf.size() - head), std::memory_order_relaxed);
+        releaseLock();
+        return true;
+    }
+    inline bool tryStealFront(int32_t& out) noexcept {
+        if (approxSize.load(std::memory_order_relaxed) <= 0) return false;
+        if (lockFlag.exchange(1, std::memory_order_acquire) != 0) return false;
+        if (head >= buf.size()) {
+            approxSize.store(0, std::memory_order_relaxed);
+            releaseLock();
+            return false;
+        }
+        out = buf[head++];
+        approxSize.store((int)(buf.size() - head), std::memory_order_relaxed);
+        releaseLock();
+        return true;
     }
 };
 

@@ -1,5 +1,51 @@
 # Changelog — NCS External LDL BackSolve & Iterative Refinement Module
 
+## [v6.0] - 2026-12-10 (Merged from `feat/v6.0-dataflow-overlap`)
+
+### 变更摘要（单右端项架构创新：无全局屏障顶树数据流、Roofline L3 弹性调度与回代-迭代精化子树级流水重叠）
+针对多核扩展性瓶颈（`v5.2` 在 `T=16→32` 时底树良好扩展但顶树因 86–1,010 次全局同步屏障、原子 CAS 竞争与 SMT 同核碰撞大幅劣化，以及迭代精化与回代完全串行割裂导致重复置换、池重入与缓存冷启动），在不破坏任何既有核心接口与跨平台（x86_64 AVX-512/AVX2 + ARM64 SVE/NEON + Scalar）兼容性的前提下，完成 **四大单右端项数据流与调度架构创新**，并将**确定性并行（`det=1`, `memcmp == 0`）**与**迭代精化（IR）**作为一等核心能力原生融合：
+
+### 变更文件清单（相对 `v5.2`）
+- `src/platform_arch.hpp`：
+  - **Roofline L3 域弹性顶树线程预算 `recommendedTopThreads()` & `HybridGate`**：基于单层顶树工作量与单 L3 域容量不变量（`avgWorkPerLevel = topWork / nTopLevels` 对比 `L3_domain / 4`）自动区分两类场景：
+    - 带宽受限胖顶树（`>= L3/4`，如 `mouse_gene`、`Ga19As19H42`、`CurlCurl_2`、`nlpkkt80`）：保持全核跨全 CCD 并行；
+    - 延迟受限薄顶树（`< L3/4`，如 `ca2010`、`ecology1`、`boyd2`、`Spielman_k300`）：将顶树收缩至单 L3 域物理核（如单 CCD 8 核，零跨 CCD 屏障跳数），并通过 `HybridGate`（短自旋 `1024` 次后进入 `std::condition_variable` 零 CPU 休眠，含 ARM64 弱内存序 `seq_cst` Dekker 护栏）停泊多余线程，释放睿频并避免 OS 抢占；
+  - **单 NUMA 全物理核 L3 域均匀分布（`T <= totalPhysCores`）**：将单 NUMA 多 CCD 机器的 L3 连续绑核上限由 `totalPhysCores / 2` 提升至 `totalPhysCores`，根治 `T=32` 未绑核时主线程 `tid == 0` 与工作线程发生 SMT 同核碰撞导致的性能腰斩；均匀 2-NUMA（Xeon 8378C）与层次化 4-NUMA（ARM64 160C）策略完全保持不变；
+  - 新增零 `libnuma` 批量地址物理 NUMA 查询 `queryAddressesNumaNodes()`（`SYS_move_pages`）、缓存行隔离无锁窃取双端队列 `WorkDeque`（本地 LIFO / 远端 FIFO 窃取）及调试环境变量 `NCS_LDL_BACKSOLVE_TOP_THREADS`。
+- `src/solve_plan.hpp`：
+  - **无全局屏障顶树宏链 DAG（`TopMacroChainDag`）**：对小超节点顶树森林收缩最大单子链，前代采用无队列**延续传递（Continuation-Passing）**驱动，回代采用深度优先 + `WorkDeque` 工作窃取驱动；彻底消除传统层级全局屏障与 `AtomicSubDouble` 竞争，统一使用确定性发送/拉取缓冲 `v6SendBuf` / `v6PullSegs`（单右端项 `det=0` 与 `det=1` 统一零原子）；
+  - **大超节点前瞻重叠流水与行分块协同散射（`UpperLevel1`）**：基于 9 矩阵 X-ray 剖析实证（`topL21` 中 `87.9%–99.0%` 的行落在父节点之上 `rows_above_parent`，仅 `1%–12%` 落在父节点内 `rows_in_parent`）：
+    - 前代单大节点 **Priority-Split 重叠**：`tid == 0` 优先散射极小段 `rows_in_parent` 后立即启动父节点 `L22(p)` TRSV，同时 `tid = 1..Ttop-1` 并行散射 90%–99% 的 `rows_above_parent`；
+    - 回代单大节点 **Double-Buffered 前瞻重叠**：`tid == 0` 归约当前缓冲并执行 `L22^T(p)` + `rows_in_parent(c)`，同时 `tid = 1..Ttop-1` 并行预计算子节点 `rows_above_parent(c)`；
+    - 多大节点（`nBig >= 2`）缓存行对齐**行分块协同前代散射**（整层降至 1 次屏障，带 `avgRowsPerActiveSlice >= 128` 粒度护栏）；
+  - **融合输入置换与 NUMA Owner-Computes 底树调度**：将底树 `Step 0–2` 输入置换融合进 `botFwd`，将顶树输入置换融合进 `topBufReduce`（消除 `Step 0–2` 全局屏障）；多 NUMA 主机在 `BuildNumericPlan` 中基于 `SYS_move_pages` 批量探测构建 `numaThreadSubtrees`；提取 `ExecuteSubtreeFwd1` / `ExecuteSubtreeBwd1` / `PrepareTopTree1Iter` / `ExecuteTopTree1` 供迭代精化零拷贝复用；多右端项路径 `ExecuteBackSolveMulti` 保持 100% 原样。
+- `src/iter_refine.hpp`：
+  - **消除全部 `std::memset`**（12 处全部替换为 `std::fill_n` / 值初始化，实现全核心 0 `memset` 合规）；
+  - **零原子单遍缓存驻留 SpMV & `||A||_inf`**：当 `n * nAct * T <= 6,291,456` 时（覆盖 `mouse_gene`、`cond-mat-2005`、`Ga19As19H42` 等稠密原矩阵至 `T=32`），利用上三角性质 `srcT <= tid` 单遍零原子规约（同时服务 `det=0` 与 `det=1`），将 `mouse_gene` 2 轮 SpMV 从 **181 ms 压缩至 ~4 ms（45x+ 提速）**；
+  - **基于消元树分隔定理的子树级回代-迭代精化统一流水线（`PermutedSubtreeCsr` + `ExecuteSolveAndRefine1Pipelined`）**：9/9 实证确认 `crossSubtreeEdges == 0`（底树占原矩阵非零元 `71.5%–98.0%`），将整个单右端项 Solve + 多轮 IR 折叠进 **单次持久 `SpinPool::parallelRun`**，全程在置换空间 `xP`/`rP`/`bP` 内免去中间轮次随机置换，按子树背靠背在 L1/L2 热缓存内执行 `botBwd(st) → Fused Backup+Axpy(st) → Local SpMV(st)`（`!det` 且 `step == 0` 确认未收敛时非投机融合早启 `step-1 botFwd(st)`），回滚时直接从 `prevXP` 零拷贝反置换恢复，且 `det=1` 100% 位级对齐。
+- `src/ncs_ext_backsolve.cpp`：
+  - 基于 C++17 SFINAE（`ContextHasMatrixView`）兼容 NCSolver 3.7.3+ `ctx->hasMatrix`（`ctx->n/ptr/ids/val`）与旧版头文件零告警编译，零访问 `ctx->reserved[]`；默认保持纯回代路径零开销，显式开启 `NCS_LDL_BACKSOLVE_REFINE_STEPS=K` 时无缝路由至 `ExecuteSolveAndRefine`。
+- `tests/test_v6_unit_ir.cpp`、`bench/benchmark_v6_ir.cpp`、`bench/ir_shim.cpp`、`scripts/make_release_bundle.sh`、`logs/v6.0/`、`releases/v6.0/`：新增零硬编码全量单元测试、跨版本交错迭代精化基准测试（`NatIR` vs `v5.2 IR` vs `v6.0 IR`）与 `v6.0` 离线交付包（`SHA256SUMS` 同步覆盖 `src/iter_refine.hpp` 与 `include/NcsLdlExtRefine.h`）。
+
+### 3 节点独占计算节点（AMD EPYC 9T24 32C, Slurm `--exclusive`）核心验证结果
+- **单右端项纯回代（`nRhs=1`）**：
+  - **19 矩阵核心集（`T=16, det=0`）**：稳态几何平均 `v5.2 = 3.768x` → **`v6.0 (-O3) = 3.850x`**（**+2.25%**，`10W/6T/3L`）；亮点：`Cube_Coup_dt6 +21.1%`（`1011.37 → 835.31 ms`）、`nlpkkt80 +17.2%`（`339.98 → 290.07 ms`, `3.13x`）、`boyd2 +16.2%`、`Spielman_k300 +9.3%`（重分解首解 `+16.8%`）、`Long_Coup_dt0 +7.0%`（重分解首解 `+15.2%`）；`-O2`（`3.727x`）在 `nlpkkt80`（`290.19 ms`）、`Spielman_k300`、`Long_Coup_dt0`、`CurlCurl_2/3` 均优于 `v5.2 -O3`。
+  - **9 矩阵 `T=8 det=0`**：`v5.2 = 3.879x` → **`v6.0 = 4.036x`**（**+3.83%**，`mouse_gene +29.6%`、`boyd2 +8.5%`）。
+  - **9 矩阵 `T=32 det=0`（突破 32 核扩展瓶颈）**：`v5.2 = 3.226x` → **`v6.0 = 3.621x`**（**+12.30%**，`7W/0T/2L`，重分解首解 `+11.6%`）：`ca2010 +33.9%`、`Spielman_k300 +26.6%`、`boyd2 +21.0%`、`CurlCurl_2 +19.1%`、`mouse_gene +16.2%`（`45.58 ms`，**快于 `T=16`**）、`ecology1 +15.2%`、`Ga19As19H42 +4.3%`。
+  - **9 矩阵 `T=32 det=1`（100% 位级对齐 `memcmp == 0`）**：`v5.2 = 2.821x` → **`v6.0 = 3.347x`**（**+18.91%**，`7W/1T/1L`）：`ca2010 +66.0%`、`ecology1 +39.1%`、`Spielman_k300 +27.5%`、`CurlCurl_2 +26.5%`、`mouse_gene +21.3%`（`45.72 ms`，**快于 `T=16 det=1`**）、`boyd2 +12.8%`、`nlpkkt80 +3.6%`。
+  - **跨 ISA & Multi-RHS 回归校验**：`AVX2` 4 矩阵 `T=16` 较 `v5.2` **`+1.86%`**（`2W/2T/0L` 零回退）；`nRhs=4` 6 矩阵保持 `4.935x` 稳健。
+- **统一求解 + 迭代精化（10 矩阵交错 A/B，`steps=2`，`NatIR` vs `v5.2 IR` vs `v6.0 Pipelined IR`）**：
+  - `T=8  det=0`：较原生 **`5.225x`**，较 `v5.2 IR` **`1.234x (+23.41%)`**；
+  - `T=16 det=0`：较原生 **`5.690x`**，较 `v5.2 IR` **`1.234x (+23.40%)`**（**10/10 全胜**，`mouse_gene 2.56x / 9.38x Nat`、`boyd2 1.65x / 6.40x Nat`、`mario002 1.46x`、`ecology1 11.99x Nat`）；
+  - `T=16 det=1`（**10/10 位级对齐**）：较原生 **`5.859x`**，较 `v5.2 IR` **`1.497x (+49.68%)`**（**10/10 全胜**，`mario002 2.99x`、`ca2010 2.11x`、`Spielman_k300 1.69x`、`ecology1 1.64x / 13.78x Nat`、`boyd2 1.62x`、`Spielman_k200 1.40x`）；
+  - `T=32 det=0`：较原生 **`5.968x`**，较 `v5.2 IR` **`1.754x (+75.44%)`**（**10/10 全胜**，`boyd2 3.26x`、`ecology1 2.93x / 12.31x Nat`、`mario002 2.81x`、`mouse_gene 2.32x / 10.11x Nat`、`ca2010 1.72x`、`CurlCurl_2 1.49x`、`Spielman_k200 1.41x`）；
+  - `T=32 det=1`（**10/10 位级对齐**）：较原生 **`5.254x`**，较 `v5.2 IR` **`1.994x (+99.41% — 近 2 倍提速!)`**（**10/10 全胜**，`mario002 4.04x`、`boyd2 3.77x`、`ca2010 3.21x`、`ecology1 1.99x`、`Spielman_k300 1.98x`、`Spielman_k200 1.84x`、`mouse_gene 1.56x / 10.58x Nat` (`98.24 ms`, 快于 `T=16`)、`CurlCurl_2 1.45x`、`Ga19As19H42 1.22x`）。
+- **测试与合入红线**：
+  - 9 矩阵单元测试（多 NUMA 策略、`HybridGate` 32t×200、`WorkDeque` 4096 并发窃取、Pure BackSolve `T=1/8/16/32 det=1`、`nRhs=4`、IR `det=1`、3.7.3 `ctx->hasMatrix` 钩子、强制发散位级回滚、`avx2`/`scalar` 兼容）全部 **0 失败**；
+  - `memset` 计数 = **0**、`ctx->reserved[]` 源码使用 = **0**、`-std=c++17 -O2/-O3 -Wall -Wextra -Werror` **零告警**。
+
+---
+
 ## [v5.2] - 2026-12-10 (Merged from `feat/v5.2-dense-numa-stability`)
 
 ### 变更摘要（v5 大版本收尾：稠密 TLB 分块、稀疏回代 STLF 消除与 4-NUMA 稳定性治理）
