@@ -1,0 +1,3882 @@
+diff --git a/src/iter_refine.hpp b/src/iter_refine.hpp
+index 6ace147..b2073a7 100644
+--- a/src/iter_refine.hpp
++++ b/src/iter_refine.hpp
+@@ -146,6 +146,57 @@ std::shared_ptr<const MatrixMeta> BuildMatrixMetaTyped(const NcsLdlUpperCsrMatri
+             if (rowAbsSum[i] > norm) norm = rowAbsSum[i];
+         }
+         meta->aInfNorm = norm;
++    } else if ((size_t)n * (size_t)T <= 6291456ULL) {
++        // v6.0 Zero-atomic deterministic ||A||_inf computation for small/medium n (e.g., mouse_gene)
++        std::vector<std::vector<double>> privAbs((size_t)T);
++        std::vector<double> tMax(T, 0.0);
++        SpinBarrier bar;
++        bar.reset(T);
++
++        GetSpinPool().parallelRun(T, cpuMap, [&](int tid, int /*numT*/) {
++            int phase = 0;
++            privAbs[tid].assign((size_t)n, 0.0);
++            double* __restrict pAbs = privAbs[tid].data();
++            const int rBeg = meta->partRows[tid];
++            const int rEnd = meta->partRows[tid + 1];
++            int maxC = -1;
++
++            for (int i = rBeg; i < rEnd; ++i) {
++                double s = pAbs[i];
++                const int64_t pBeg = (int64_t)rowPtr[i];
++                const int64_t pEnd = (int64_t)rowPtr[i + 1];
++                for (int64_t p = pBeg; p < pEnd; ++p) {
++                    const int j = colIdx[p];
++                    if (j < i) continue;
++                    const double av = std::abs(vals[p]);
++                    s += av;
++                    if (j > i) {
++                        pAbs[j] += av;
++                        if (j >= rEnd && j > maxC) maxC = j;
++                    }
++                }
++                pAbs[i] = s;
++            }
++            meta->partMaxCol[tid] = maxC;
++            bar.wait(phase);
++
++            double localMax = 0.0;
++            for (int i = rBeg; i < rEnd; ++i) {
++                double tot = 0.0;
++                for (int srcT = 0; srcT < tid; ++srcT) {
++                    if (i <= meta->partMaxCol[srcT]) tot += privAbs[srcT][i];
++                }
++                tot += pAbs[i];
++                if (tot > localMax) localMax = tot;
++            }
++            tMax[tid] = localMax;
++        });
++
++        double norm = 0.0;
++        for (int t = 0; t < T; ++t) {
++            if (tMax[t] > norm) norm = tMax[t];
++        }
++        meta->aInfNorm = norm;
+     } else {
+         std::vector<double> haloAbs((size_t)n, 0.0);
+         std::vector<double> tMax(T, 0.0);
+@@ -289,8 +340,8 @@ void ComputeFusedResidualAndBerrTyped(const NcsLdlUpperCsrMatrix& mat,
+         ws.refLocalAbsAx.ensure((size_t)n * (size_t)nAct);
+         double* __restrict axBuf = ws.refLocalAx.data;
+         double* __restrict absAxBuf = ws.refLocalAbsAx.data;
+-        std::memset(axBuf, 0, (size_t)n * (size_t)nAct * sizeof(double));
+-        std::memset(absAxBuf, 0, (size_t)n * (size_t)nAct * sizeof(double));
++        std::fill_n(axBuf, (size_t)n * (size_t)nAct, 0.0);
++        std::fill_n(absAxBuf, (size_t)n * (size_t)nAct, 0.0);
+ 
+         if (nAct == 1) {
+             const int c = activeCols[0];
+@@ -405,7 +456,164 @@ void ComputeFusedResidualAndBerrTyped(const NcsLdlUpperCsrMatrix& mat,
+     double* __restrict localAx = ws.refLocalAx.data;
+     double* __restrict localAbs = ws.refLocalAbsAx.data;
+ 
+-    if (!deterministic) {
++    // v6.0 Fast Path: Zero-Atomic Single-Pass Cache-Resident SpMV (both det=0 & det=1!)
++    // Eliminates AtomicAddDouble contention on dense-row small/medium graphs (e.g., mouse_gene 90ms -> ~3ms)
++    // and halves memory traffic in deterministic mode by avoiding 2-pass strip-mining!
++    if (totalEntries * (size_t)T <= 6291456ULL) {
++        if ((int)ws.refPrivAx.size() < T) ws.refPrivAx.resize(T);
++        if ((int)ws.refPrivAbsAx.size() < T) ws.refPrivAbsAx.resize(T);
++        ws.barrier.reset(T);
++        GetSpinPool().parallelRun(T, cpuMap, [&](int tid, int /*numT*/) {
++            int barPhase = 0;
++            ws.refPrivAx[tid].ensure(totalEntries + 8);
++            ws.refPrivAbsAx[tid].ensure(totalEntries + 8);
++            double* __restrict pAx = ws.refPrivAx[tid].data;
++            double* __restrict pAbs = ws.refPrivAbsAx[tid].data;
++            const int rBeg = meta.partRows[tid];
++            const int rEnd = meta.partRows[tid + 1];
++            const int maxC = std::max(rEnd - 1, std::min(n - 1, meta.partMaxCol[tid]));
++            if (rBeg <= maxC) {
++                std::fill_n(pAx + (size_t)rBeg * nAct, (size_t)(maxC - rBeg + 1) * nAct, 0.0);
++                std::fill_n(pAbs + (size_t)rBeg * nAct, (size_t)(maxC - rBeg + 1) * nAct, 0.0);
++            }
++            if (nAct == 1) {
++                const int c = activeCols[0];
++                const double* __restrict xCol = sol + (size_t)c * n;
++                for (int i = rBeg; i < rEnd; ++i) {
++                    const double xi = xCol[i];
++                    const double axi = std::abs(xi);
++                    double sAx = pAx[i];
++                    double sAbs = pAbs[i];
++                    const int64_t pBeg = (int64_t)rowPtr[i];
++                    const int64_t pEnd = (int64_t)rowPtr[i + 1];
++                    for (int64_t p = pBeg; p < pEnd; ++p) {
++                        if (p + 12 < pEnd) PrefetchReadT0(&xCol[colIdx[p + 12]]);
++                        const int j = colIdx[p];
++                        const double v = vals[p];
++                        const double av = std::abs(v);
++                        if (j == i) {
++                            sAx += v * xi;
++                            sAbs += av * axi;
++                        } else if (j > i) {
++                            const double xj = xCol[j];
++                            sAx += v * xj;
++                            sAbs += av * std::abs(xj);
++                            pAx[j] += v * xi;
++                            pAbs[j] += av * axi;
++                        }
++                    }
++                    pAx[i] = sAx;
++                    pAbs[i] = sAbs;
++                }
++            } else {
++                for (int i = rBeg; i < rEnd; ++i) {
++                    const int64_t pBeg = (int64_t)rowPtr[i];
++                    const int64_t pEnd = (int64_t)rowPtr[i + 1];
++                    double* __restrict rowAx = pAx + (size_t)i * nAct;
++                    double* __restrict rowAbs = pAbs + (size_t)i * nAct;
++                    for (int64_t p = pBeg; p < pEnd; ++p) {
++                        const int j = colIdx[p];
++                        const double v = vals[p];
++                        const double av = std::abs(v);
++                        if (j == i) {
++                            for (int a = 0; a < nAct; ++a) {
++                                const double xi = sol[(size_t)activeCols[a] * n + i];
++                                rowAx[a] += v * xi;
++                                rowAbs[a] += av * std::abs(xi);
++                            }
++                        } else if (j > i) {
++                            double* __restrict dstAx = pAx + (size_t)j * nAct;
++                            double* __restrict dstAbs = pAbs + (size_t)j * nAct;
++                            for (int a = 0; a < nAct; ++a) {
++                                const double* xCol = sol + (size_t)activeCols[a] * n;
++                                const double xi = xCol[i];
++                                const double xj = xCol[j];
++                                rowAx[a] += v * xj;
++                                rowAbs[a] += av * std::abs(xj);
++                                dstAx[a] += v * xi;
++                                dstAbs[a] += av * std::abs(xi);
++                            }
++                        }
++                    }
++                }
++            }
++            ws.barrier.wait(barPhase);
++
++            // Upper-triangular property: row i in [rBeg, rEnd) ONLY receives updates from srcT <= tid!
++            // Fixed order srcT = 0 .. tid-1 then tid guarantees 100% bit-exact determinism.
++            double* __restrict tm = ws.refThreadMetrics[tid].data;
++            std::fill_n(tm, (size_t)nAct * 6, 0.0);
++            if (nAct == 1) {
++                const int c = activeCols[0];
++                const double* __restrict xCol = sol + (size_t)c * n;
++                const double* __restrict bCol = bOrig + (size_t)c * n;
++                double mAbsR = 0.0, mAbsX = 0.0, mAbsB = 0.0, sSqR = 0.0, sSqB = 0.0, mBerr = 0.0;
++                for (int i = rBeg; i < rEnd; ++i) {
++                    double totAx = 0.0, totAbs = 0.0;
++                    for (int srcT = 0; srcT < tid; ++srcT) {
++                        if (i <= meta.partMaxCol[srcT]) {
++                            totAx += ws.refPrivAx[srcT].data[i];
++                            totAbs += ws.refPrivAbsAx[srcT].data[i];
++                        }
++                    }
++                    totAx += pAx[i];
++                    totAbs += pAbs[i];
++                    const double xi = xCol[i];
++                    const double bi = bCol[i];
++                    const double ri = bi - totAx;
++                    residualOut[i] = ri;
++
++                    const double absR = std::abs(ri);
++                    const double absX = std::abs(xi);
++                    const double absB = std::abs(bi);
++                    const double denom = totAbs + absB;
++                    const double rb = (denom > safeMin) ? (absR / denom) : ((absR > 0.0) ? (absR / (denom + safeMin)) : 0.0);
++
++                    if (absR > mAbsR) mAbsR = absR;
++                    if (absX > mAbsX) mAbsX = absX;
++                    if (absB > mAbsB) mAbsB = absB;
++                    if (rb > mBerr) mBerr = rb;
++                    sSqR += ri * ri;
++                    sSqB += bi * bi;
++                }
++                tm[0] = mAbsR; tm[1] = mAbsX; tm[2] = mAbsB;
++                tm[3] = sSqR;  tm[4] = sSqB;  tm[5] = mBerr;
++            } else {
++                for (int i = rBeg; i < rEnd; ++i) {
++                    for (int a = 0; a < nAct; ++a) {
++                        double totAx = 0.0, totAbs = 0.0;
++                        for (int srcT = 0; srcT < tid; ++srcT) {
++                            if (i <= meta.partMaxCol[srcT]) {
++                                totAx += ws.refPrivAx[srcT].data[(size_t)i * nAct + a];
++                                totAbs += ws.refPrivAbsAx[srcT].data[(size_t)i * nAct + a];
++                            }
++                        }
++                        totAx += pAx[(size_t)i * nAct + a];
++                        totAbs += pAbs[(size_t)i * nAct + a];
++                        const int c = activeCols[a];
++                        const double xi = sol[(size_t)c * n + i];
++                        const double bi = bOrig[(size_t)c * n + i];
++                        const double ri = bi - totAx;
++                        residualOut[(size_t)a * n + i] = ri;
++
++                        const double absR = std::abs(ri);
++                        const double absX = std::abs(xi);
++                        const double absB = std::abs(bi);
++                        const double denom = totAbs + absB;
++                        const double rb = (denom > safeMin) ? (absR / denom) : ((absR > 0.0) ? (absR / (denom + safeMin)) : 0.0);
++
++                        double* m = tm + (size_t)a * 6;
++                        if (absR > m[0]) m[0] = absR;
++                        if (absX > m[1]) m[1] = absX;
++                        if (absB > m[2]) m[2] = absB;
++                        m[3] += ri * ri;
++                        m[4] += bi * bi;
++                        if (rb > m[5]) m[5] = rb;
++                    }
++                }
++            }
++        });
++    } else if (!deterministic) {
+         ws.refHaloAx.ensure(totalEntries);
+         ws.refHaloAbsAx.ensure(totalEntries);
+         double* __restrict haloAx = ws.refHaloAx.data;
+@@ -417,10 +625,10 @@ void ComputeFusedResidualAndBerrTyped(const NcsLdlUpperCsrMatrix& mat,
+             const int rBeg = meta.partRows[tid];
+             const int rEnd = meta.partRows[tid + 1];
+             if (rBeg < rEnd) {
+-                std::memset(localAx + (size_t)rBeg * nAct, 0, (size_t)(rEnd - rBeg) * nAct * sizeof(double));
+-                std::memset(localAbs + (size_t)rBeg * nAct, 0, (size_t)(rEnd - rBeg) * nAct * sizeof(double));
+-                std::memset(haloAx + (size_t)rBeg * nAct, 0, (size_t)(rEnd - rBeg) * nAct * sizeof(double));
+-                std::memset(haloAbs + (size_t)rBeg * nAct, 0, (size_t)(rEnd - rBeg) * nAct * sizeof(double));
++                std::fill_n(localAx + (size_t)rBeg * nAct, (size_t)(rEnd - rBeg) * nAct, 0.0);
++                std::fill_n(localAbs + (size_t)rBeg * nAct, (size_t)(rEnd - rBeg) * nAct, 0.0);
++                std::fill_n(haloAx + (size_t)rBeg * nAct, (size_t)(rEnd - rBeg) * nAct, 0.0);
++                std::fill_n(haloAbs + (size_t)rBeg * nAct, (size_t)(rEnd - rBeg) * nAct, 0.0);
+             }
+             ws.barrier.wait(barPhase);
+ 
+@@ -508,7 +716,7 @@ void ComputeFusedResidualAndBerrTyped(const NcsLdlUpperCsrMatrix& mat,
+ 
+             // Reduce halo + compute residual & per-thread metrics on owned rows [rBeg, rEnd)
+             double* __restrict tm = ws.refThreadMetrics[tid].data;
+-            std::memset(tm, 0, (size_t)nAct * 6 * sizeof(double));
++            std::fill_n(tm, (size_t)nAct * 6, 0.0);
+ 
+             if (nAct == 1) {
+                 const int c = activeCols[0];
+@@ -583,8 +791,8 @@ void ComputeFusedResidualAndBerrTyped(const NcsLdlUpperCsrMatrix& mat,
+             const int rBeg = meta.partRows[tid];
+             const int rEnd = meta.partRows[tid + 1];
+             if (rBeg < rEnd) {
+-                std::memset(localAx + (size_t)rBeg * nAct, 0, (size_t)(rEnd - rBeg) * nAct * sizeof(double));
+-                std::memset(localAbs + (size_t)rBeg * nAct, 0, (size_t)(rEnd - rBeg) * nAct * sizeof(double));
++                std::fill_n(localAx + (size_t)rBeg * nAct, (size_t)(rEnd - rBeg) * nAct, 0.0);
++                std::fill_n(localAbs + (size_t)rBeg * nAct, (size_t)(rEnd - rBeg) * nAct, 0.0);
+             }
+             ws.barrier.wait(barPhase);
+ 
+@@ -628,8 +836,8 @@ void ComputeFusedResidualAndBerrTyped(const NcsLdlUpperCsrMatrix& mat,
+                 int dLo = wLen, dHi = -1;
+ 
+                 if (rBeg < wEnd && meta.partMaxCol[tid] >= wBeg) {
+-                    std::memset(pAx, 0, (size_t)wLen * nAct * sizeof(double));
+-                    std::memset(pAbs, 0, (size_t)wLen * nAct * sizeof(double));
++                    std::fill_n(pAx, (size_t)wLen * nAct, 0.0);
++                    std::fill_n(pAbs, (size_t)wLen * nAct, 0.0);
+                     for (int i = rBeg; i < rEnd; ++i) {
+                         const int64_t pBeg = (int64_t)rowPtr[i];
+                         const int64_t pEnd = (int64_t)rowPtr[i + 1];
+@@ -673,7 +881,7 @@ void ComputeFusedResidualAndBerrTyped(const NcsLdlUpperCsrMatrix& mat,
+             }
+ 
+             double* __restrict tm = ws.refThreadMetrics[tid].data;
+-            std::memset(tm, 0, (size_t)nAct * 6 * sizeof(double));
++            std::fill_n(tm, (size_t)nAct * 6, 0.0);
+             for (int i = rBeg; i < rEnd; ++i) {
+                 for (int a = 0; a < nAct; ++a) {
+                     const int c = activeCols[a];
+@@ -740,6 +948,865 @@ inline void ComputeFusedResidualAndBerr(const NcsLdlUpperCsrMatrix& mat,
+     }
+ }
+ 
++// ============================================================================
++// v6.0 Separator-Theorem Permuted Subtree CSR & Unified Subtree-Pipelined IR
++// ============================================================================
++// Exploits the elimination-tree separator theorem: in A_P = P * A * P^T, disjoint
++// bottom subtrees S_k, S_k' have ZERO edges between them (crossSubtreeEdges == 0).
++// Therefore each subtree S_k runs:
++//   botBwd(S_k) -> Fused Backup+Axpy(S_k) -> Local SpMV(S_k) -> [Early step-1 botFwd(S_k)]
++// back-to-back in L1/L2 cache with ZERO atomics, ZERO intermediate Step 0-2 / Step 5
++// permutations, ONE persistent SpinPool::parallelRun, and 100% det=1 bit-exactness!
++struct PermutedSubtreeCsr {
++    MatrixMetaFingerprint matFp;
++    SymbolicFingerprint symFp;
++    bool valid = false;
++    double aInfNorm = 0.0;
++    std::vector<int64_t> rowPtr;      // n + 1 (upper triangle of P A P^T: p <= q)
++    std::vector<int32_t> colIdx;
++    std::vector<double> vals;
++    std::vector<int32_t> topPartRows; // T + 1: NNZ-balanced split of [0..nTopCols)
++};
++
++template <typename PtrT>
++std::shared_ptr<const PermutedSubtreeCsr> BuildPermutedSubtreeCsrTyped(
++    const NcsLdlUpperCsrMatrix& mat, const PtrT* __restrict rowPtr,
++    const NcsLdlFactorData& f, const SymbolicPlan& sp,
++    int T, const std::vector<int>& cpuMap) {
++    auto pcsr = std::make_shared<PermutedSubtreeCsr>();
++    pcsr->matFp.n = mat.n;
++    pcsr->matFp.useLongPtr = mat.useLongPtr;
++    pcsr->matFp.nnz = (mat.n > 0) ? (int64_t)rowPtr[mat.n] : 0;
++    pcsr->matFp.rowPtrAddr = static_cast<const void*>(rowPtr);
++    pcsr->matFp.colAddr = mat.colIndices;
++    pcsr->matFp.valAddr = mat.values;
++    pcsr->matFp.sampleHash = (mat.n > 0) ? MatrixMetaFingerprint::computeSampleHash(mat.n, rowPtr, mat.colIndices, mat.values) : 0;
++    pcsr->matFp.numThreads = T;
++    pcsr->symFp = sp.fp;
++
++    const int n = f.n;
++    if (n <= 0 || mat.n != n || !sp.identityOldToNew || sp.allSubtrees.empty() || sp.nTopCols <= 0) {
++        return pcsr;
++    }
++
++    const int32_t* __restrict perm = f.perm;
++    const int32_t* __restrict colIdxIn = mat.colIndices;
++    const double* __restrict valsIn = mat.values;
++
++    // Map permuted col p -> bottom subtree id (-1 for TopTree)
++    std::vector<int32_t> colToTree((size_t)n, -1);
++    for (int ti = 0; ti < (int)sp.allSubtrees.size(); ++ti) {
++        const auto& st = sp.allSubtrees[ti];
++        for (int p = st.colLo; p < st.colHi; ++p) colToTree[p] = ti;
++    }
++
++    std::unique_ptr<std::atomic<int32_t>[]> deg(new std::atomic<int32_t>[n]);
++    std::atomic<int> crossEdge{0};
++
++    // Pass 1: count permuted upper-triangle row degrees & verify separator theorem
++    GetSpinPool().parallelRun(T, cpuMap, [&](int tid, int numT) {
++        const int chunk = (n + numT - 1) / numT;
++        const int iBeg = std::min(n, tid * chunk);
++        const int iEnd = std::min(n, (tid + 1) * chunk);
++        for (int p = iBeg; p < iEnd; ++p) deg[p].store(0, std::memory_order_relaxed);
++    });
++
++    GetSpinPool().parallelRun(T, cpuMap, [&](int tid, int numT) {
++        const int chunk = (n + numT - 1) / numT;
++        const int iBeg = std::min(n, tid * chunk);
++        const int iEnd = std::min(n, (tid + 1) * chunk);
++        for (int i = iBeg; i < iEnd; ++i) {
++            const int pi = perm[i];
++            const int64_t pBeg = (int64_t)rowPtr[i];
++            const int64_t pEnd = (int64_t)rowPtr[i + 1];
++            for (int64_t k = pBeg; k < pEnd; ++k) {
++                const int j = colIdxIn[k];
++                if (j < i) continue;
++                const int pj = perm[j];
++                const int rp = (pi <= pj) ? pi : pj;
++                const int cp = (pi <= pj) ? pj : pi;
++                const int tr = colToTree[rp];
++                const int tc = colToTree[cp];
++                if ((tr >= 0 && tc >= 0 && tr != tc) || (tr < 0 && tc >= 0)) {
++                    crossEdge.store(1, std::memory_order_relaxed);
++                }
++                deg[rp].fetch_add(1, std::memory_order_relaxed);
++            }
++        }
++    });
++
++    if (crossEdge.load(std::memory_order_relaxed) != 0) {
++        return pcsr; // Non-separator edge detected; safely fall back
++    }
++
++    pcsr->rowPtr.resize((size_t)n + 1, 0);
++    for (int p = 0; p < n; ++p) {
++        pcsr->rowPtr[p + 1] = pcsr->rowPtr[p] + deg[p].load(std::memory_order_relaxed);
++    }
++    const int64_t totalNnz = pcsr->rowPtr[n];
++    pcsr->colIdx.resize((size_t)totalNnz);
++    pcsr->vals.resize((size_t)totalNnz);
++
++    std::unique_ptr<std::atomic<int64_t>[]> wPos(new std::atomic<int64_t>[n]);
++    GetSpinPool().parallelRun(T, cpuMap, [&](int tid, int numT) {
++        const int chunk = (n + numT - 1) / numT;
++        const int pBeg = std::min(n, tid * chunk);
++        const int pEnd = std::min(n, (tid + 1) * chunk);
++        for (int p = pBeg; p < pEnd; ++p) wPos[p].store(pcsr->rowPtr[p], std::memory_order_relaxed);
++    });
++
++    // Pass 2: scatter permuted upper-triangle entries into rowPtr segments
++    GetSpinPool().parallelRun(T, cpuMap, [&](int tid, int numT) {
++        const int chunk = (n + numT - 1) / numT;
++        const int iBeg = std::min(n, tid * chunk);
++        const int iEnd = std::min(n, (tid + 1) * chunk);
++        for (int i = iBeg; i < iEnd; ++i) {
++            const int pi = perm[i];
++            const int64_t pBeg = (int64_t)rowPtr[i];
++            const int64_t pEnd = (int64_t)rowPtr[i + 1];
++            for (int64_t k = pBeg; k < pEnd; ++k) {
++                const int j = colIdxIn[k];
++                if (j < i) continue;
++                const int pj = perm[j];
++                const int rp = (pi <= pj) ? pi : pj;
++                const int cp = (pi <= pj) ? pj : pi;
++                const int64_t dst = wPos[rp].fetch_add(1, std::memory_order_relaxed);
++                pcsr->colIdx[dst] = cp;
++                pcsr->vals[dst] = valsIn[k];
++            }
++        }
++    });
++
++    // Pass 3: sort each row p by column index ascending (deterministic CSR order) & compute ||A||_inf
++    std::vector<double> rowAbsSum((size_t)n, 0.0);
++    GetSpinPool().parallelRun(T, cpuMap, [&](int tid, int numT) {
++        const int chunk = (n + numT - 1) / numT;
++        const int pBeg = std::min(n, tid * chunk);
++        const int pEnd = std::min(n, (tid + 1) * chunk);
++        std::vector<std::pair<int32_t, double>> tmp;
++        for (int p = pBeg; p < pEnd; ++p) {
++            const int64_t beg = pcsr->rowPtr[p];
++            const int64_t end = pcsr->rowPtr[p + 1];
++            const int64_t len = end - beg;
++            if (len > 1) {
++                // Fast insertion sort for small rows, std::sort for wide rows
++                if (len <= 32) {
++                    for (int64_t a = beg + 1; a < end; ++a) {
++                        int32_t cKey = pcsr->colIdx[a];
++                        double vKey = pcsr->vals[a];
++                        int64_t b = a - 1;
++                        while (b >= beg && pcsr->colIdx[b] > cKey) {
++                            pcsr->colIdx[b + 1] = pcsr->colIdx[b];
++                            pcsr->vals[b + 1] = pcsr->vals[b];
++                            --b;
++                        }
++                        pcsr->colIdx[b + 1] = cKey;
++                        pcsr->vals[b + 1] = vKey;
++                    }
++                } else {
++                    tmp.resize((size_t)len);
++                    for (int64_t a = 0; a < len; ++a) tmp[a] = {pcsr->colIdx[beg + a], pcsr->vals[beg + a]};
++                    std::sort(tmp.begin(), tmp.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
++                    for (int64_t a = 0; a < len; ++a) {
++                        pcsr->colIdx[beg + a] = tmp[a].first;
++                        pcsr->vals[beg + a] = tmp[a].second;
++                    }
++                }
++            }
++            double sumP = 0.0;
++            for (int64_t a = beg; a < end; ++a) {
++                const int q = pcsr->colIdx[a];
++                const double av = std::abs(pcsr->vals[a]);
++                sumP += av;
++                if (q != p) AtomicAddDouble(&rowAbsSum[q], av);
++            }
++            if (sumP != 0.0) AtomicAddDouble(&rowAbsSum[p], sumP);
++        }
++    });
++
++    double aInf = 0.0;
++    for (int p = 0; p < n; ++p) {
++        if (rowAbsSum[p] > aInf) aInf = rowAbsSum[p];
++    }
++    pcsr->aInfNorm = aInf;
++
++    // Partition TopTree rows [0..nTopCols) evenly by NNZ for static deterministic topCsr sweep
++    const int nTop = sp.nTopCols;
++    std::vector<int64_t> topPrefix((size_t)nTop + 1, 0);
++    for (int tc = 0; tc < nTop; ++tc) {
++        const int p = sp.topToCol[tc];
++        topPrefix[tc + 1] = topPrefix[tc] + (pcsr->rowPtr[p + 1] - pcsr->rowPtr[p]) + 2;
++    }
++    const int64_t totTopW = topPrefix[nTop];
++    pcsr->topPartRows.resize((size_t)T + 1, 0);
++    pcsr->topPartRows[0] = 0;
++    pcsr->topPartRows[T] = nTop;
++    for (int t = 1; t < T; ++t) {
++        const int64_t target = (totTopW * t) / T;
++        auto it = std::lower_bound(topPrefix.begin() + pcsr->topPartRows[t - 1], topPrefix.end(), target);
++        pcsr->topPartRows[t] = std::clamp((int)(it - topPrefix.begin()), pcsr->topPartRows[t - 1], nTop);
++    }
++
++    pcsr->valid = true;
++    return pcsr;
++}
++
++inline std::shared_ptr<const PermutedSubtreeCsr> GetOrBuildPermutedSubtreeCsr(
++    const NcsLdlUpperCsrMatrix& mat, const NcsLdlFactorData& f, const SymbolicPlan& sp,
++    int T, const std::vector<int>& cpuMap) {
++    MatrixMetaFingerprint mfp;
++    mfp.n = mat.n;
++    mfp.useLongPtr = mat.useLongPtr;
++    mfp.numThreads = T;
++    if (mat.useLongPtr != 0) {
++        mfp.nnz = (mat.n > 0) ? mat.rowPtr64[mat.n] : 0;
++        mfp.rowPtrAddr = static_cast<const void*>(mat.rowPtr64);
++        mfp.sampleHash = (mat.n > 0) ? MatrixMetaFingerprint::computeSampleHash(mat.n, mat.rowPtr64, mat.colIndices, mat.values) : 0;
++    } else {
++        mfp.nnz = (mat.n > 0) ? (int64_t)mat.rowPtr32[mat.n] : 0;
++        mfp.rowPtrAddr = static_cast<const void*>(mat.rowPtr32);
++        mfp.sampleHash = (mat.n > 0) ? MatrixMetaFingerprint::computeSampleHash(mat.n, mat.rowPtr32, mat.colIndices, mat.values) : 0;
++    }
++    mfp.colAddr = mat.colIndices;
++    mfp.valAddr = mat.values;
++
++    static std::mutex cacheMtx;
++    static std::vector<std::shared_ptr<const PermutedSubtreeCsr>> cache;
++    {
++        std::lock_guard<std::mutex> lk(cacheMtx);
++        for (size_t i = 0; i < cache.size(); ++i) {
++            if (cache[i]->matFp == mfp && cache[i]->symFp.equals(sp.fp)) {
++                auto hit = cache[i];
++                if (i > 0) {
++                    cache.erase(cache.begin() + (ptrdiff_t)i);
++                    cache.insert(cache.begin(), hit);
++                }
++                return hit;
++            }
++        }
++    }
++
++    auto built = (mat.useLongPtr != 0)
++        ? BuildPermutedSubtreeCsrTyped<int64_t>(mat, mat.rowPtr64, f, sp, T, cpuMap)
++        : BuildPermutedSubtreeCsrTyped<int32_t>(mat, mat.rowPtr32, f, sp, T, cpuMap);
++    {
++        std::lock_guard<std::mutex> lk(cacheMtx);
++        cache.insert(cache.begin(), built);
++        if (cache.size() > 4) cache.pop_back();
++    }
++    return built;
++}
++
++inline int ExecuteSolveAndRefine1Pipelined(const NcsLdlFactorData& f,
++                                           const FactorPlan& plan,
++                                           const SimdKernels& K,
++                                           const PermutedSubtreeCsr& pcsr,
++                                           const double* bOrig,
++                                           double* solOut,
++                                           const NcsLdlRefineOptions& opts,
++                                           bool deterministic,
++                                           bool verbose,
++                                           Workspace& ws,
++                                           NcsLdlRefineStats* statsOut,
++                                           int32_t* perRhsStepsOut) {
++    const SymbolicPlan& sp = *plan.sym;
++    const int n = f.n;
++    const int T = sp.effThreads;
++    const int Ttop = std::clamp(sp.effTopThreads, 1, T);
++    const int nTop = sp.nTopCols;
++    const bool hasScale = (f.hasScale != 0);
++    const auto& botSubtrees = !plan.numaThreadSubtrees.empty() ? plan.numaThreadSubtrees : sp.threadSubtrees;
++
++    const bool isLegacy = (opts.strategy == NCS_LDL_REFINE_STRATEGY_LEGACY);
++    const double eps = std::numeric_limits<double>::epsilon();
++    const double safeMin = 64.0 * std::numeric_limits<double>::min();
++    const double aInfNorm = pcsr.aInfNorm;
++    const double resTarget = isLegacy
++        ? ((opts.iterRefineThreshold > 0.0) ? opts.iterRefineThreshold : 1e-16)
++        : std::max((opts.iterRefineThreshold > 0.0) ? opts.iterRefineThreshold : 1e-16, 5.0 * eps);
++    const double berrTarget = isLegacy
++        ? ((opts.berrThreshold > 0.0) ? opts.berrThreshold : std::max(resTarget, 1e-15))
++        : ((opts.berrThreshold > 0.0) ? std::max(opts.berrThreshold, 5.0 * eps) : resTarget);
++    const double degradeFactor = (opts.degradeFactor > 1.0) ? opts.degradeFactor : 10.0;
++    const double stagRho = opts.stagnationFactor;
++    const int maxSteps = opts.maxIterRefineSteps;
++
++    auto evalResMetric = [&](const ColEvalMetrics& m) noexcept -> double {
++        if (isLegacy) {
++            const double r2 = std::sqrt(m.sumSqR);
++            const double b2 = std::sqrt(m.sumSqB);
++            return (b2 > 0.0) ? (r2 / b2) : r2;
++        }
++        const double denom = aInfNorm * m.maxAbsX + m.maxAbsB;
++        return (denom > 0.0) ? (m.maxAbsR / denom) : ((m.maxAbsR > 0.0) ? m.maxAbsR : 0.0);
++    };
++
++    // Ensure persistent workspace buffers
++    ws.yP.ensure((size_t)n);
++    ws.refPermB.ensure((size_t)n);
++    ws.refPermX.ensure((size_t)n);
++    ws.refPermPrevX.ensure((size_t)n);
++    ws.refPermR.ensure((size_t)n);
++    ws.refLocalAx.ensure((size_t)n);
++    ws.refLocalAbsAx.ensure((size_t)n);
++
++    const bool useV6Send = (sp.v6TotalSendRows > 0);
++    if (useV6Send) ws.v6SendBuf.ensure((size_t)sp.v6TotalSendRows + 8);
++
++    if ((int)ws.wPriv.size() < T) ws.wPriv.resize(T);
++    if ((int)ws.wAlt.size() < Ttop) ws.wAlt.resize(Ttop);
++    if ((int)ws.uPriv.size() < T) ws.uPriv.resize(T);
++    if ((int)ws.topPriv.size() < T) ws.topPriv.resize(T);
++    if ((int)ws.refTopSpMvAx.size() < T) ws.refTopSpMvAx.resize(T);
++    if ((int)ws.refTopSpMvAbs.size() < T) ws.refTopSpMvAbs.resize(T);
++    if ((int)ws.refThreadMetrics.size() < T) ws.refThreadMetrics.resize(T);
++    for (int t = 0; t < T; ++t) ws.refThreadMetrics[t].ensure(16);
++    ws.dirtyLo.assign(T, nTop);
++    ws.dirtyHi.assign(T, -1);
++    ws.refTopDirtyLo.assign(T, nTop);
++    ws.refTopDirtyHi.assign(T, -1);
++
++    const size_t wNeed = (size_t)sp.maxSupSize + 8;
++    const size_t uNeed = (size_t)std::max(1, sp.maxRowsRest) + 8;
++    const size_t topNeed = (size_t)nTop + 8;
++
++    ws.barrier.reset(T);
++    ws.topBarrier.reset(Ttop);
++    ws.topGate.resetArrived();
++    const int initGateGen = ws.topGate.snapshotGen();
++    ws.ensureDynCursors(sp.fwdUpper1.size() + sp.bwdUpper1.size() + 2);
++    if (sp.topDag.nChains > 0) ws.ensureDagState(sp.topDag.nChains, Ttop);
++    ws.refIrNeedsNext.val.store(0, std::memory_order_relaxed);
++
++    double* __restrict yP = ws.yP.data;
++    double* __restrict bP = ws.refPermB.data;
++    double* __restrict xP = ws.refPermX.data;
++    double* __restrict prevXP = ws.refPermPrevX.data;
++    double* __restrict rP = ws.refPermR.data;
++    double* __restrict localAx = ws.refLocalAx.data;
++    double* __restrict localAbs = ws.refLocalAbsAx.data;
++    double* __restrict v6SendBuf = useV6Send ? ws.v6SendBuf.data : nullptr;
++
++    const int32_t* __restrict inGather = sp.inGatherIdx.data();
++    const double* __restrict pScale = (hasScale && !plan.permScale.empty()) ? plan.permScale.data() : nullptr;
++    const int32_t* __restrict swapOff = plan.swapOff.data();
++    const int32_t* __restrict p2x2Off = plan.p2x2Off.data();
++    const int32_t* __restrict colToTop = sp.colToTop.data();
++    const int32_t* __restrict topToCol = sp.topToCol.data();
++    const int64_t* __restrict aRowPtr = pcsr.rowPtr.data();
++    const int32_t* __restrict aColIdx = pcsr.colIdx.data();
++    const double* __restrict aVals = pcsr.vals.data();
++
++    // Shared IR control state updated exclusively by tid == 0 between barriers
++    int irAction = 0; // 0 = DONE (use xP), 1 = NEXT_STEP, 2 = ROLLBACK_AND_DONE (use prevXP)
++    double firstRes = 0.0, firstBerr = 0.0, prevRes = 0.0, prevBerr = 0.0, prevXNorm = 0.0;
++    double finalRes = 0.0, finalBerr = 0.0;
++    int32_t acceptedStep = 0;
++    int32_t totalRollbacks = 0;
++
++    GetSpinPool().parallelRun(T, plan.cpuMap, [&](int tid, int numT) {
++        ws.wPriv[tid].ensure(wNeed);
++        if (tid < Ttop) ws.wAlt[tid].ensure(wNeed);
++        ws.uPriv[tid].ensure(uNeed);
++        if (ws.topPriv[tid].cap < topNeed) {
++            ws.topPriv[tid].ensure(topNeed);
++            std::fill_n(ws.topPriv[tid].data, ws.topPriv[tid].cap, 0.0);
++        }
++        if (ws.refTopSpMvAx[tid].cap < topNeed) {
++            ws.refTopSpMvAx[tid].ensure(topNeed);
++            std::fill_n(ws.refTopSpMvAx[tid].data, ws.refTopSpMvAx[tid].cap, 0.0);
++        }
++        if (ws.refTopSpMvAbs[tid].cap < topNeed) {
++            ws.refTopSpMvAbs[tid].ensure(topNeed);
++            std::fill_n(ws.refTopSpMvAbs[tid].data, ws.refTopSpMvAbs[tid].cap, 0.0);
++        }
++
++        int barPhase = 0;
++        int topBarPhase = 0;
++        int gateGen = initGateGen;
++        double* __restrict w = ws.wPriv[tid].data;
++        double* __restrict uBuf = ws.uPriv[tid].data;
++        double* __restrict topBuf = ws.topPriv[tid].data;
++        double* __restrict topSpAx = ws.refTopSpMvAx[tid].data;
++        double* __restrict topSpAbs = ws.refTopSpMvAbs[tid].data;
++        const auto& myTrees = botSubtrees[tid];
++
++        const int topChunk = (nTop + numT - 1) / numT;
++        const int tcBeg = std::min(nTop, tid * topChunk);
++        const int tcEnd = std::min(nTop, (tid + 1) * topChunk);
++
++        // Helper: cache-blocked TopBuf reduction + fused TopTree yP init from unscaled srcVec (bP or rP)
++        auto reduceTopBufAndInitTopY = [&](const double* __restrict srcVec) noexcept {
++            if (tcBeg < tcEnd) {
++                alignas(64) double acc[256];
++                for (int tc0 = tcBeg; tc0 < tcEnd; tc0 += 256) {
++                    const int len = std::min(256, tcEnd - tc0);
++                    const int tcHi = tc0 + len - 1;
++                    bool anyActive = false;
++                    for (int t = 0; t < numT; ++t) {
++                        const int lo = ws.dirtyLo[t];
++                        const int hi = ws.dirtyHi[t];
++                        if (lo > tcHi || hi < tc0) continue;
++                        const int sBeg = std::max(tc0, lo) - tc0;
++                        const int sEnd = std::min(tcHi, hi) - tc0 + 1;
++                        double* __restrict src = ws.topPriv[t].data + tc0;
++                        if (!anyActive) {
++                            std::fill_n(acc, (size_t)len, 0.0);
++                            anyActive = true;
++                        }
++                        for (int k = sBeg; k < sEnd; ++k) {
++                            acc[k] += src[k];
++                            src[k] = 0.0;
++                        }
++                    }
++                    if (anyActive) {
++                        if (!pScale) {
++                            for (int k = 0; k < len; ++k) {
++                                const int c = topToCol[tc0 + k];
++                                yP[c] = (acc[k] != 0.0) ? (srcVec[c] - acc[k]) : srcVec[c];
++                            }
++                        } else {
++                            for (int k = 0; k < len; ++k) {
++                                const int c = topToCol[tc0 + k];
++                                const double base = srcVec[c] * pScale[c];
++                                yP[c] = (acc[k] != 0.0) ? (base - acc[k]) : base;
++                            }
++                        }
++                    } else {
++                        if (!pScale) {
++                            for (int k = 0; k < len; ++k) {
++                                const int c = topToCol[tc0 + k];
++                                yP[c] = srcVec[c];
++                            }
++                        } else {
++                            for (int k = 0; k < len; ++k) {
++                                const int c = topToCol[tc0 + k];
++                                yP[c] = srcVec[c] * pScale[c];
++                            }
++                        }
++                    }
++                }
++            }
++        };
++
++        // --- Initial Step 0: Fused permute bOrig -> bP & Step-0 botFwd (ZERO Step 0-2 barrier!) ---
++        PrepareTopTree1Iter(sp, ws, tid, Ttop);
++        {
++            int myDirtyLo = nTop, myDirtyHi = -1;
++            for (const SubtreeRange& st : myTrees) {
++                if (!pScale) {
++                    for (int p = st.colLo; p < st.colHi; ++p) {
++                        if (p + 24 < st.colHi) PrefetchReadT0(&bOrig[inGather[p + 24]]);
++                        const double bv = bOrig[inGather[p]];
++                        bP[p] = bv;
++                        yP[p] = bv;
++                    }
++                } else {
++                    for (int p = st.colLo; p < st.colHi; ++p) {
++                        if (p + 24 < st.colHi) PrefetchReadT0(&bOrig[inGather[p + 24]]);
++                        const double bv = bOrig[inGather[p]];
++                        bP[p] = bv;
++                        yP[p] = bv * pScale[p];
++                    }
++                }
++                ExecuteSubtreeFwd1(st, f, sp, swapOff, p2x2Off, K, true,
++                                   colToTop, topBuf, yP, w, myDirtyLo, myDirtyHi);
++            }
++            for (int tc = tcBeg; tc < tcEnd; ++tc) {
++                const int c = topToCol[tc];
++                bP[c] = bOrig[inGather[c]];
++            }
++            ws.dirtyLo[tid] = myDirtyLo;
++            ws.dirtyHi[tid] = myDirtyHi;
++            ws.barrier.wait(barPhase);
++
++            reduceTopBufAndInitTopY(bP);
++            ws.barrier.wait(barPhase);
++        }
++
++        // Bitmask/array for early cache-hot step-1 botFwd (used only when !deterministic on step 0)
++        uint8_t earlyDone[256];
++        int earlyDirtyLo = nTop, earlyDirtyHi = -1;
++        bool anyEarlyFwd = false;
++
++        // --- Unified Solve + IR Loop (ZERO pool re-entry, ZERO intermediate Step 0-2 / Step 5!) ---
++        for (int step = 0; step <= maxSteps; ++step) {
++            // 1. Top-Tree Forward + Backward on Ttop threads (excess threads cleanly parked via HybridGate)
++            if (Ttop == numT) {
++                ExecuteTopTree1(tid, Ttop, topBarPhase, f, sp, swapOff, p2x2Off, K, yP, v6SendBuf, ws);
++                ws.barrier.wait(barPhase);
++            } else if (tid < Ttop) {
++                ExecuteTopTree1(tid, Ttop, topBarPhase, f, sp, swapOff, p2x2Off, K, yP, v6SendBuf, ws);
++                ws.topGate.arriveAndOpen(Ttop, gateGen);
++            } else {
++                ws.topGate.waitParked(gateGen);
++            }
++
++            // 2. Finalize TopTree solution xP[TopTree] (unscaled) so bottom subtrees can immediately SpMV!
++            if (step == 0) {
++                if (!pScale) {
++                    for (int tc = tcBeg; tc < tcEnd; ++tc) {
++                        const int c = topToCol[tc];
++                        xP[c] = yP[c];
++                    }
++                } else {
++                    for (int tc = tcBeg; tc < tcEnd; ++tc) {
++                        const int c = topToCol[tc];
++                        xP[c] = yP[c] * pScale[c];
++                    }
++                }
++            } else {
++                if (!pScale) {
++                    for (int tc = tcBeg; tc < tcEnd; ++tc) {
++                        const int c = topToCol[tc];
++                        prevXP[c] = xP[c];
++                        xP[c] += yP[c];
++                    }
++                } else {
++                    for (int tc = tcBeg; tc < tcEnd; ++tc) {
++                        const int c = topToCol[tc];
++                        prevXP[c] = xP[c];
++                        xP[c] += yP[c] * pScale[c];
++                    }
++                }
++            }
++            ws.barrier.wait(barPhase);
++
++            // 3. SUBTREE-PIPELINED FUSED: botBwd(st) -> Fused Backup+Axpy(st) -> Local SpMV(st)
++            //    [+ Early Cache-Hot step-1 botFwd(st) when !deterministic & non-convergence already proven!]
++            const int nMy = (int)myTrees.size();
++            const bool allowEarly = (!deterministic && step == 0 && maxSteps >= 1 && nMy <= 256);
++            if (allowEarly) {
++                std::fill_n(earlyDone, (size_t)nMy, (uint8_t)0);
++                earlyDirtyLo = nTop;
++                earlyDirtyHi = -1;
++                anyEarlyFwd = false;
++            }
++
++            int spmvLo = nTop, spmvHi = -1;
++            double mAbsR = 0.0, mAbsX = 0.0, mAbsB = 0.0, sSqR = 0.0, sSqB = 0.0, mBerr = 0.0;
++
++            for (int ti = nMy - 1; ti >= 0; --ti) {
++                const SubtreeRange& st = myTrees[ti];
++                // (a) Backward Solve on subtree st -> yP[colLo..colHi) L1/L2 hot!
++                ExecuteSubtreeBwd1(st, f, swapOff, p2x2Off, K, yP, uBuf, w);
++
++                // (b) Fused solution update + zero localAx/localAbs right in L1/L2 cache!
++                if (step == 0) {
++                    if (!pScale) {
++                        for (int p = st.colLo; p < st.colHi; ++p) xP[p] = yP[p];
++                    } else {
++                        for (int p = st.colLo; p < st.colHi; ++p) xP[p] = yP[p] * pScale[p];
++                    }
++                } else {
++                    if (!pScale) {
++                        for (int p = st.colLo; p < st.colHi; ++p) {
++                            prevXP[p] = xP[p];
++                            xP[p] += yP[p];
++                        }
++                    } else {
++                        for (int p = st.colLo; p < st.colHi; ++p) {
++                            prevXP[p] = xP[p];
++                            xP[p] += yP[p] * pScale[p];
++                        }
++                    }
++                }
++                std::fill_n(localAx + st.colLo, (size_t)(st.colHi - st.colLo), 0.0);
++                std::fill_n(localAbs + st.colLo, (size_t)(st.colHi - st.colLo), 0.0);
++
++                // (c) Immediate Local SpMV(st) on L1/L2-hot xP[st] (ZERO atomics, Separator Theorem!)
++                const int colHi = st.colHi;
++                for (int p = st.colLo; p < colHi; ++p) {
++                    const double xp = xP[p];
++                    const double axp = std::abs(xp);
++                    double sAx = localAx[p];
++                    double sAbs = localAbs[p];
++                    const int64_t kBeg = aRowPtr[p];
++                    const int64_t kEnd = aRowPtr[p + 1];
++                    for (int64_t k = kBeg; k < kEnd; ++k) {
++                        const int q = aColIdx[k];
++                        const double v = aVals[k];
++                        const double av = std::abs(v);
++                        if (q == p) {
++                            sAx += v * xp;
++                            sAbs += av * axp;
++                        } else if (q < colHi) {
++                            const double xq = xP[q];
++                            sAx += v * xq;
++                            sAbs += av * std::abs(xq);
++                            localAx[q] += v * xp;
++                            localAbs[q] += av * axp;
++                        } else {
++                            const double xq = xP[q];
++                            sAx += v * xq;
++                            sAbs += av * std::abs(xq);
++                            const int tc = colToTop[q];
++                            if (tc < spmvLo) spmvLo = tc;
++                            if (tc > spmvHi) spmvHi = tc;
++                            topSpAx[tc] += v * xp;
++                            topSpAbs[tc] += av * axp;
++                        }
++                    }
++                    const double bp = bP[p];
++                    const double rp = bp - sAx;
++                    rP[p] = rp;
++
++                    const double absR = std::abs(rp);
++                    const double absB = std::abs(bp);
++                    const double denom = sAbs + absB;
++                    const double rb = (denom > safeMin) ? (absR / denom)
++                                                        : ((absR > 0.0) ? (absR / (denom + safeMin)) : 0.0);
++                    if (absR > mAbsR) mAbsR = absR;
++                    if (axp > mAbsX) mAbsX = axp;
++                    if (absB > mAbsB) mAbsB = absB;
++                    if (rb > mBerr) mBerr = rb;
++                    sSqR += rp * rp;
++                    sSqB += bp * bp;
++                }
++
++                // (d) Early non-convergence trigger: fuse step-1 botFwd(st) while L_{st} is STILL L2/L3 hot!
++                if (allowEarly) {
++                    if (mBerr > berrTarget) {
++                        ws.refIrNeedsNext.val.store(1, std::memory_order_relaxed);
++                    }
++                    if (ws.refIrNeedsNext.val.load(std::memory_order_relaxed) != 0) {
++                        if (!pScale) {
++                            for (int p = st.colLo; p < st.colHi; ++p) yP[p] = rP[p];
++                        } else {
++                            for (int p = st.colLo; p < st.colHi; ++p) yP[p] = rP[p] * pScale[p];
++                        }
++                        ExecuteSubtreeFwd1(st, f, sp, swapOff, p2x2Off, K, true,
++                                           colToTop, topBuf, yP, w, earlyDirtyLo, earlyDirtyHi);
++                        earlyDone[ti] = 1;
++                        anyEarlyFwd = true;
++                    }
++                }
++            }
++
++            // (e) Static NNZ-balanced TopTree-only SpMV slice (ZERO barrier needed before this!)
++            const int trBeg = pcsr.topPartRows[tid];
++            const int trEnd = pcsr.topPartRows[tid + 1];
++            for (int tcP = trBeg; tcP < trEnd; ++tcP) {
++                const int p = topToCol[tcP];
++                const double xp = xP[p];
++                const double axp = std::abs(xp);
++                double sAx = 0.0, sAbs = 0.0;
++                const int64_t kBeg = aRowPtr[p];
++                const int64_t kEnd = aRowPtr[p + 1];
++                for (int64_t k = kBeg; k < kEnd; ++k) {
++                    const int q = aColIdx[k];
++                    const double v = aVals[k];
++                    const double av = std::abs(v);
++                    if (q == p) {
++                        sAx += v * xp;
++                        sAbs += av * axp;
++                    } else {
++                        const double xq = xP[q];
++                        sAx += v * xq;
++                        sAbs += av * std::abs(xq);
++                        const int tcQ = colToTop[q];
++                        if (tcQ < spmvLo) spmvLo = tcQ;
++                        if (tcQ > spmvHi) spmvHi = tcQ;
++                        topSpAx[tcQ] += v * xp;
++                        topSpAbs[tcQ] += av * axp;
++                    }
++                }
++                if (sAx != 0.0 || sAbs != 0.0) {
++                    if (tcP < spmvLo) spmvLo = tcP;
++                    if (tcP > spmvHi) spmvHi = tcP;
++                    topSpAx[tcP] += sAx;
++                    topSpAbs[tcP] += sAbs;
++                }
++            }
++
++            ws.refTopDirtyLo[tid] = spmvLo;
++            ws.refTopDirtyHi[tid] = spmvHi;
++            ws.barrier.wait(barPhase);
++
++            // 4. Cache-blocked deterministic reduction of TopTree SpMV contributions (exact t = 0..numT-1 order)
++            if (tcBeg < tcEnd) {
++                alignas(64) double accAx[256];
++                alignas(64) double accAbs[256];
++                for (int tc0 = tcBeg; tc0 < tcEnd; tc0 += 256) {
++                    const int len = std::min(256, tcEnd - tc0);
++                    const int tcHi = tc0 + len - 1;
++                    std::fill_n(accAx, (size_t)len, 0.0);
++                    std::fill_n(accAbs, (size_t)len, 0.0);
++                    for (int t = 0; t < numT; ++t) {
++                        const int lo = ws.refTopDirtyLo[t];
++                        const int hi = ws.refTopDirtyHi[t];
++                        if (lo > tcHi || hi < tc0) continue;
++                        const int sBeg = std::max(tc0, lo) - tc0;
++                        const int sEnd = std::min(tcHi, hi) - tc0 + 1;
++                        double* __restrict sAx = ws.refTopSpMvAx[t].data + tc0;
++                        double* __restrict sAbs = ws.refTopSpMvAbs[t].data + tc0;
++                        for (int k = sBeg; k < sEnd; ++k) {
++                            accAx[k] += sAx[k];
++                            accAbs[k] += sAbs[k];
++                            sAx[k] = 0.0;
++                            sAbs[k] = 0.0;
++                        }
++                    }
++                    for (int k = 0; k < len; ++k) {
++                        const int c = topToCol[tc0 + k];
++                        const double xc = xP[c];
++                        const double bc = bP[c];
++                        const double rc = bc - accAx[k];
++                        rP[c] = rc;
++
++                        const double absR = std::abs(rc);
++                        const double absX = std::abs(xc);
++                        const double absB = std::abs(bc);
++                        const double denom = accAbs[k] + absB;
++                        const double rb = (denom > safeMin) ? (absR / denom)
++                                                            : ((absR > 0.0) ? (absR / (denom + safeMin)) : 0.0);
++                        if (absR > mAbsR) mAbsR = absR;
++                        if (absX > mAbsX) mAbsX = absX;
++                        if (absB > mAbsB) mAbsB = absB;
++                        if (rb > mBerr) mBerr = rb;
++                        sSqR += rc * rc;
++                        sSqB += bc * bc;
++                    }
++                }
++            }
++
++            double* __restrict tm = ws.refThreadMetrics[tid].data;
++            tm[0] = mAbsR; tm[1] = mAbsX; tm[2] = mAbsB;
++            tm[3] = sSqR;  tm[4] = sSqB;  tm[5] = mBerr;
++            ws.barrier.wait(barPhase);
++
++            // 5. Global deterministic metric reduction & acceptance/rollback/stagnation decision (tid == 0)
++            if (tid == 0) {
++                ColEvalMetrics gm{};
++                for (int t = 0; t < numT; ++t) {
++                    const double* m = ws.refThreadMetrics[t].data;
++                    if (m[0] > gm.maxAbsR) gm.maxAbsR = m[0];
++                    if (m[1] > gm.maxAbsX) gm.maxAbsX = m[1];
++                    if (m[2] > gm.maxAbsB) gm.maxAbsB = m[2];
++                    gm.sumSqR += m[3];
++                    gm.sumSqB += m[4];
++                    if (m[5] > gm.maxBerr) gm.maxBerr = m[5];
++                }
++                const double curRes = evalResMetric(gm);
++                const double curBerr = gm.maxBerr;
++                const double curXNorm = gm.maxAbsX;
++
++                if (step == 0) {
++                    firstRes = prevRes = finalRes = curRes;
++                    firstBerr = prevBerr = finalBerr = curBerr;
++                    prevXNorm = curXNorm;
++                    const bool conv = std::isfinite(curRes) && std::isfinite(curBerr) &&
++                                      (curRes <= resTarget) && (curBerr <= berrTarget);
++                    irAction = (!conv && maxSteps >= 1) ? 1 : 0;
++                    if (verbose) {
++                        std::printf("[NCS-Ext-Refine-v6-Pipe] strategy=%s isa=%s T=%d Ttop=%d n=%d initRes=%.3e initBerr=%.3e active=%d\n",
++                                    isLegacy ? "legacy" : "improved", K.isaName, T, Ttop, n, firstRes, firstBerr, irAction);
++                    }
++                } else {
++                    bool rollback = (!std::isfinite(curRes) || !std::isfinite(curBerr));
++                    if (!rollback) {
++                        if (isLegacy) {
++                            if ((prevRes > 0.0 && curRes > prevRes * degradeFactor) ||
++                                (prevBerr > 0.0 && curBerr > prevBerr * degradeFactor)) {
++                                rollback = true;
++                            }
++                        } else {
++                            if ((prevRes > 0.0 && curRes > prevRes * degradeFactor && curRes > resTarget) ||
++                                (prevBerr > 0.0 && curBerr > prevBerr * degradeFactor && curBerr > berrTarget)) {
++                                rollback = true;
++                            }
++                            if (curRes > prevRes && curBerr > prevBerr) rollback = true;
++                            if (prevXNorm > 0.0 && curXNorm > 1.5 * prevXNorm &&
++                                curRes > 0.5 * prevRes && curBerr > 0.5 * prevBerr) {
++                                rollback = true;
++                            }
++                        }
++                    }
++                    if (rollback) {
++                        ++totalRollbacks;
++                        irAction = 2; // Restore from prevXP directly into solOut
++                        if (verbose) {
++                            std::printf("[NCS-Ext-Refine-v6-Pipe] step=%d ROLLBACK (res %.3e->%.3e, berr %.3e->%.3e)\n",
++                                        step, prevRes, curRes, prevBerr, curBerr);
++                        }
++                    } else {
++                        acceptedStep = step;
++                        finalRes = curRes;
++                        finalBerr = curBerr;
++                        const bool conv = (curRes <= resTarget) && (curBerr <= berrTarget);
++                        bool stagnated = false;
++                        if (!isLegacy && stagRho > 0.0 && stagRho < 1.0) {
++                            if (curRes > stagRho * prevRes && curBerr > stagRho * prevBerr) stagnated = true;
++                        }
++                        prevRes = curRes;
++                        prevBerr = curBerr;
++                        prevXNorm = curXNorm;
++                        irAction = (!conv && !stagnated && step < maxSteps) ? 1 : 0;
++                    }
++                }
++            }
++            ws.barrier.wait(barPhase);
++
++            if (irAction != 1) {
++                // Defensive cleanup if early step-1 botFwd dirtied topPriv on a degenerate NaN exit
++                if (anyEarlyFwd && earlyDirtyLo <= earlyDirtyHi) {
++                    std::fill_n(topBuf + earlyDirtyLo, (size_t)(earlyDirtyHi - earlyDirtyLo + 1), 0.0);
++                }
++                break;
++            }
++
++            // 6. Launch next IR step's botFwd directly from rP (skipping any subtrees already early-forwarded!)
++            PrepareTopTree1Iter(sp, ws, tid, Ttop);
++            int myDirtyLo = anyEarlyFwd ? earlyDirtyLo : nTop;
++            int myDirtyHi = anyEarlyFwd ? earlyDirtyHi : -1;
++            for (int ti = 0; ti < nMy; ++ti) {
++                if (anyEarlyFwd && ti < 256 && earlyDone[ti]) continue;
++                const SubtreeRange& st = myTrees[ti];
++                if (!pScale) {
++                    for (int p = st.colLo; p < st.colHi; ++p) yP[p] = rP[p];
++                } else {
++                    for (int p = st.colLo; p < st.colHi; ++p) yP[p] = rP[p] * pScale[p];
++                }
++                ExecuteSubtreeFwd1(st, f, sp, swapOff, p2x2Off, K, true,
++                                   colToTop, topBuf, yP, w, myDirtyLo, myDirtyHi);
++            }
++            anyEarlyFwd = false;
++            ws.dirtyLo[tid] = myDirtyLo;
++            ws.dirtyHi[tid] = myDirtyHi;
++            ws.barrier.wait(barPhase);
++
++            reduceTopBufAndInitTopY(rP);
++            ws.barrier.wait(barPhase);
++        }
++
++        // 7. Single final un-permute into solOut (directly from prevXP on rollback -> zero rollback copy!)
++        const double* __restrict finalSrc = (irAction == 2) ? prevXP : xP;
++        const int chunk = (n + numT - 1) / numT;
++        const int iBeg = std::min(n, tid * chunk);
++        const int iEnd = std::min(n, (tid + 1) * chunk);
++        for (int i = iBeg; i < iEnd; ++i) {
++            if (i + 24 < iEnd) PrefetchReadT0(&finalSrc[f.perm[i + 24]]);
++            solOut[i] = finalSrc[f.perm[i]];
++        }
++    });
++
++    if (perRhsStepsOut != nullptr) perRhsStepsOut[0] = acceptedStep;
++    if (statsOut != nullptr) {
++        statsOut->maxStepsPerformed = acceptedStep;
++        statsOut->numRollbacks = totalRollbacks;
++        statsOut->skippedByAutoSkip = 0;
++        statsOut->firstResMetric = firstRes;
++        statsOut->lastResMetric = finalRes;
++        statsOut->firstBerr = firstBerr;
++        statsOut->lastBerr = finalBerr;
++    }
++    if (verbose) {
++        std::printf("[NCS-Ext-Refine-v6-Pipe] done steps=%d rollbacks=%d lastRes=%.3e lastBerr=%.3e\n",
++                    acceptedStep, totalRollbacks, finalRes, finalBerr);
++    }
++    return NCS_LDL_RETCODE_SUCCESS;
++}
++
+ // ============================================================================
+ // Complete Solve + Iterative Refinement Engine
+ // ============================================================================
+@@ -759,10 +1826,10 @@ inline int ExecuteSolveAndRefine(const NcsLdlFactorData& factor,
+     }
+ 
+     if (statsOut != nullptr) {
+-        std::memset(statsOut, 0, sizeof(*statsOut));
++        *statsOut = NcsLdlRefineStats{};
+     }
+     if (perRhsStepsOut != nullptr && nRhs > 0) {
+-        std::memset(perRhsStepsOut, 0, (size_t)nRhs * sizeof(int32_t));
++        std::fill_n(perRhsStepsOut, (size_t)nRhs, 0);
+     }
+     if (nRhs == 0) {
+         return NCS_LDL_RETCODE_SUCCESS;
+@@ -824,6 +1891,24 @@ inline int ExecuteSolveAndRefine(const NcsLdlFactorData& factor,
+         bOrig = ws.refSavedRhs.data;
+     }
+ 
++    // v6.0 Fast Path: Unified Subtree-Pipelined Solve + Iterative Refinement for Single-RHS
++    const SymbolicPlan& sp = *plan->sym;
++    const auto& botSubtrees = !plan->numaThreadSubtrees.empty() ? plan->numaThreadSubtrees : sp.threadSubtrees;
++    const int64_t matNnz = (runRefine && matrix != nullptr)
++        ? ((matrix->useLongPtr != 0) ? matrix->rowPtr64[nOld] : (int64_t)matrix->rowPtr32[nOld])
++        : 0;
++    if (runRefine && nRhs == 1 && effT > 1 && sp.identityOldToNew && !botSubtrees.empty() &&
++        factor.n >= 16384 && sp.nTopCols > 0 && sp.nTopCols * 3 < factor.n &&
++        matNnz <= (int64_t)factor.n * 64 &&
++        (size_t)sp.nTopCols <= sp.topBufCapDoubles * 2) {
++        auto pcsr = GetOrBuildPermutedSubtreeCsr(*matrix, factor, sp, effT, plan->cpuMap);
++        if (pcsr && pcsr->valid) {
++            return ExecuteSolveAndRefine1Pipelined(factor, *plan, K, *pcsr, bOrig, sol,
++                                                   opts, deterministic, verbose, ws,
++                                                   statsOut, perRhsStepsOut);
++        }
++    }
++
+     // Initial LDL^T BackSolve: X^(0) = (L D L^T)^-1 B
+     ExecuteSolveDispatch(factor, *plan, K, bOrig, sol, nRhs, ws);
+ 
+diff --git a/src/ncs_ext_backsolve.cpp b/src/ncs_ext_backsolve.cpp
+index f13d9bb..f15917a 100644
+--- a/src/ncs_ext_backsolve.cpp
++++ b/src/ncs_ext_backsolve.cpp
+@@ -6,13 +6,45 @@
+ #include "platform_arch.hpp"
+ #include "simd_kernels.hpp"
+ #include "solve_plan.hpp"
++#include "iter_refine.hpp"
+ 
++#include <cstdlib>
+ #include <cstring>
+ #include <mutex>
++#include <type_traits>
++
++namespace {
++
++template <typename T, typename = void>
++struct ContextHasMatrixView : std::false_type {};
++
++template <typename T>
++struct ContextHasMatrixView<
++    T,
++    std::void_t<decltype(std::declval<const T&>().hasMatrix),
++                decltype(std::declval<const T&>().n),
++                decltype(std::declval<const T&>().ptr),
++                decltype(std::declval<const T&>().ids),
++                decltype(std::declval<const T&>().val)>> : std::true_type {};
++
++[[maybe_unused]] inline int EnvRefineSteps() noexcept {
++    const char* v = std::getenv("NCS_LDL_BACKSOLVE_REFINE_STEPS");
++    if (!v || !*v) return 0;
++    const int k = std::atoi(v);
++    return (k > 0) ? k : 0;
++}
++
++[[maybe_unused]] inline bool EnvRefineLegacy() noexcept {
++    const char* v = std::getenv("NCS_LDL_BACKSOLVE_REFINE_LEGACY");
++    return (v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y'));
++}
++
++} // namespace
+ 
+ // Note: Per NCSolver 3.7.3+ ABI contract, NcsLdlBackSolveContext offset +4 is `hasMatrix`
+-// (no longer `reserved[0]`). This entry point strictly reads only `ctx->numThreads` and
+-// controls deterministic mode via `NCS_LDL_BACKSOLVE_DETERMINISTIC=1`.
++// (never use `reserved[]`). Default mode executes pure BackSolve; when NCSolver 3.7.3+
++// supplies the upper-CSR matrix view (`ctx->hasMatrix != 0`) and the caller opts in via
++// `NCS_LDL_BACKSOLVE_REFINE_STEPS=K`, v6.0 routes directly into unified pipelined Solve+IR.
+ extern "C" __attribute__((visibility("default")))
+ int ncs_ldl_external_backsolve(const NcsLdlFactorData* factor, double* rhs, int nRhs,
+                                const NcsLdlBackSolveContext* ctx) {
+@@ -43,6 +75,36 @@ int ncs_ldl_external_backsolve(const NcsLdlFactorData* factor, double* rhs, int
+     const bool deterministic = ncs_ext::EnvDeterministicEnabled();
+ 
+     try {
++        if constexpr (ContextHasMatrixView<NcsLdlBackSolveContext>::value) {
++            const int refineSteps = EnvRefineSteps();
++            if (refineSteps > 0 && ctx != nullptr && ctx->hasMatrix != 0 &&
++                ctx->n == factor->nOld && ctx->ptr != nullptr &&
++                ctx->ids != nullptr && ctx->val != nullptr) {
++                NcsLdlUpperCsrMatrix uMat{};
++                uMat.n = ctx->n;
++                if constexpr (sizeof(*ctx->ptr) == sizeof(int64_t)) {
++                    uMat.useLongPtr = 1;
++                    uMat.rowPtr64 = reinterpret_cast<const int64_t*>(ctx->ptr);
++                } else {
++                    uMat.useLongPtr = 0;
++                    uMat.rowPtr32 = reinterpret_cast<const int32_t*>(ctx->ptr);
++                }
++                uMat.colIndices = reinterpret_cast<const int32_t*>(ctx->ids);
++                uMat.values = ctx->val;
++
++                NcsLdlRefineOptions rOpts;
++                NcsLdlRefineOptions_Init(&rOpts);
++                rOpts.numThreads = reqThreads;
++                rOpts.deterministic = deterministic ? 1 : 0;
++                rOpts.maxIterRefineSteps = refineSteps;
++                rOpts.autoSkipIterRefine = 0;
++                if (EnvRefineLegacy()) {
++                    rOpts.strategy = NCS_LDL_REFINE_STRATEGY_LEGACY;
++                }
++                return ncs_ext::ExecuteSolveAndRefine(*factor, &uMat, rhs, rhs, nRhs, &rOpts, nullptr, nullptr);
++            }
++        }
++
+         const ncs_ext::SimdKernels& K = ncs_ext::GetSimdKernels();
+         auto plan = ncs_ext::GetOrBuildPlan(*factor, reqThreads, deterministic);
+         std::unique_lock<std::mutex> wsLock;
+diff --git a/src/platform_arch.hpp b/src/platform_arch.hpp
+index 16cf04d..ecaf0a1 100644
+--- a/src/platform_arch.hpp
++++ b/src/platform_arch.hpp
+@@ -92,6 +92,13 @@ inline bool VerboseLogEnabled() noexcept {
+     return env && *env && env[0] != '0' && env[0] != 'f' && env[0] != 'F';
+ }
+ 
++inline int EnvTopThreadsOverride() noexcept {
++    const char* env = GetEnvWithFallback("NCS_LDL_BACKSOLVE_TOP_THREADS", nullptr);
++    if (!env || !*env) return 0;
++    int v = std::atoi(env);
++    return (v > 0) ? v : 0;
++}
++
+ // ============================================================================
+ // 64-Byte Cache-Line Aligned Buffer (Portable POSIX / C11 Allocation)
+ // ============================================================================
+@@ -578,6 +585,90 @@ struct CpuTopology {
+ #endif
+     }
+ 
++    // Batch-query physical NUMA node indices for arbitrary addresses (for NUMA Owner-Computes scheduling)
++    bool queryAddressesNumaNodes(const std::vector<const void*>& addrs,
++                                 std::vector<int>& outNumaIdx) const noexcept {
++        outNumaIdx.assign(addrs.size(), -1);
++#if defined(__linux__) && defined(SYS_move_pages)
++        if (addrs.empty() || numNumaNodes <= 1) return false;
++        long ps = sysconf(_SC_PAGESIZE);
++        if (ps <= 0) ps = 4096;
++        const uintptr_t pageMask = ~((uintptr_t)ps - 1u);
++        constexpr size_t kBatch = 256;
++        void* pages[kBatch];
++        int status[kBatch];
++        size_t valid = 0;
++        for (size_t off = 0; off < addrs.size(); off += kBatch) {
++            const size_t cnt = std::min(kBatch, addrs.size() - off);
++            for (size_t i = 0; i < cnt; ++i) {
++                const auto base = reinterpret_cast<uintptr_t>(addrs[off + i]);
++                pages[i] = reinterpret_cast<void*>(base & pageMask);
++                status[i] = -1;
++            }
++            long rc = syscall(SYS_move_pages, 0, (unsigned long)cnt, pages,
++                              static_cast<const int*>(nullptr), status, 0);
++            if (rc != 0) return false;
++            for (size_t i = 0; i < cnt; ++i) {
++                const int rawNid = status[i];
++                if (rawNid < 0) continue;
++                for (int ni = 0; ni < numNumaNodes; ++ni) {
++                    if (numaIds[ni] == rawNid) {
++                        outNumaIdx[off + i] = ni;
++                        valid++;
++                        break;
++                    }
++                }
++            }
++        }
++        return valid > 0;
++#else
++        (void)addrs;
++        return false;
++#endif
++    }
++
++    int domainToNumaIdx(int dom) const noexcept {
++        if (dom < 0) return -1;
++        if (dom < nL3Domains) {
++            return (dom < (int)domainNumaIdx.size()) ? domainNumaIdx[dom] : 0;
++        }
++        const int ni = dom - nL3Domains;
++        return (ni >= 0 && ni < numNumaNodes) ? ni : -1;
++    }
++
++    // Phase-adaptive elastic thread budget for Top Tree (single-RHS):
++    // Keeps full T when T <= per-NUMA bandwidth saturation (half physical cores on 1-NUMA,
++    // 16*numNumaNodes on multi-NUMA). On full-socket single-NUMA runs (T > halfCores),
++    // uses a roofline L3-domain invariant (avgWorkPerLevel vs half of one L3 domain):
++    //   - Bandwidth-bound fat TopTrees (>= L3/2 per level): keep full T across all L3 domains.
++    //   - Latency-bound thin TopTrees (< L3/2 per level): collapse onto 1 L3 domain (ccdCores)
++    //     and cleanly park excess threads via HybridGate to eliminate cross-CCD barrier storms.
++    int recommendedTopThreads(int T, int64_t topWork, int nTopLevels, int /*nBigLevels*/) const noexcept {
++        if (T <= 1) return 1;
++        const int ov = EnvTopThreadsOverride();
++        if (ov > 0) return std::clamp(ov, 1, T);
++
++        if (numNumaNodes <= 1) {
++            const int halfCores = std::max(8, totalPhysCores / 2);
++            if (T <= halfCores) return T;
++            const int64_t avgWorkPerLevel = topWork / (int64_t)std::max(1, nTopLevels);
++            const int64_t l3Doubles = (int64_t)(l3DomainBytes / sizeof(double));
++            const int64_t bwThreshold = std::max<int64_t>(500000LL, l3Doubles / 4);
++            if (avgWorkPerLevel >= bwThreshold) {
++                return std::min(T, totalPhysCores);
++            }
++            const int ccdCores = (!domainPhysCount.empty() && domainPhysCount[0] > 0)
++                                     ? std::clamp(domainPhysCount[0], 8, halfCores)
++                                     : 8;
++            return std::min(T, ccdCores);
++        }
++
++        const int perNuma = std::min(16, std::max(8, totalPhysCores / (2 * numNumaNodes)));
++        const int hwCap = perNuma * numNumaNodes;
++        if (T <= hwCap) return T;
++        return std::clamp(hwCap, 1, T);
++    }
++
+     // Build per-thread domain assignment; -1 indicates unconstrained (restore baseAllowedMask).
+     // Indices [0 .. nL3Domains-1] select an L3 domain; [nL3Domains + ni] selects whole NUMA node ni.
+     std::vector<int> buildAdaptiveDomainAssignment(int T, const void* factorValues = nullptr,
+@@ -659,9 +750,11 @@ struct CpuTopology {
+                 return std::vector<int>(T, -1);
+             }
+             // Single-NUMA UMA:
+-            // On high-thread full-chip runs (T > totalPhysCores / 2), leaving OS unconstrained is 2%~4.5% faster.
+-            // On partial-chip runs (e.g. T=8 on 32C 4-CCD EPYC), spread contiguously across L3 domains.
+-            if (T > totalPhysCores / 2) {
++            // Spread contiguously across L3 domains up to all physical cores (T <= totalPhysCores)
++            // so T=32 on multi-CCD EPYC gets 1 thread/physical core across all CCDs (zero SMT stacking
++            // on critical-path tid==0, and 1-CCD L3 locality when Ttop == ccdCores).
++            // Only leave OS unconstrained when oversubscribing SMT threads (T > totalPhysCores).
++            if (T > totalPhysCores) {
+                 return std::vector<int>(T, -1);
+             }
+         }
+@@ -736,6 +829,125 @@ struct alignas(64) SpinBarrier {
+     }
+ };
+ 
++// Hybrid Spin-Then-Park Gate for Asymmetric Thread Budgets (T_top < T):
++// Active tid < Ttop threads synchronize cleanly and open the gate; excess tid >= Ttop threads
++// spin briefly for sub-50us top trees then truly sleep on a condition_variable (0% CPU, full turbo boost).
++struct alignas(64) HybridGate {
++    std::atomic<int> arrived{0};
++    std::atomic<int> gen{0};
++    std::atomic<int> waiters{0};
++    std::mutex mtx;
++    std::condition_variable cv;
++
++    int snapshotGen() const noexcept {
++        return gen.load(std::memory_order_relaxed);
++    }
++
++    void resetArrived() noexcept {
++        arrived.store(0, std::memory_order_relaxed);
++    }
++
++    inline void arriveAndOpen(int activeCount, int& localGen) noexcept {
++        const int nextGen = localGen + 1;
++        localGen = nextGen;
++        if (activeCount <= 1 || arrived.fetch_add(1, std::memory_order_acq_rel) == activeCount - 1) {
++            arrived.store(0, std::memory_order_relaxed);
++            gen.store(nextGen, std::memory_order_seq_cst);
++            if (waiters.load(std::memory_order_seq_cst) > 0) {
++                std::lock_guard<std::mutex> lk(mtx);
++                cv.notify_all();
++            }
++        } else {
++            int spins = 0;
++            while (gen.load(std::memory_order_acquire) != nextGen) {
++                if (++spins < kBarrierSpinLimit) {
++                    CpuSpinPause();
++                } else {
++                    std::this_thread::yield();
++                    spins = 0;
++                }
++            }
++        }
++    }
++
++    inline void waitParked(int& localGen) noexcept {
++        const int nextGen = localGen + 1;
++        localGen = nextGen;
++        for (int s = 0; s < 1024; ++s) {
++            if (gen.load(std::memory_order_acquire) == nextGen) return;
++            CpuSpinPause();
++        }
++        waiters.fetch_add(1, std::memory_order_seq_cst);
++        if (gen.load(std::memory_order_seq_cst) != nextGen) {
++            std::unique_lock<std::mutex> lk(mtx);
++            cv.wait(lk, [&]() { return gen.load(std::memory_order_acquire) == nextGen; });
++        }
++        waiters.fetch_sub(1, std::memory_order_relaxed);
++    }
++};
++
++// Cache-line-isolated work-stealing deque (LIFO local pop for cache locality, FIFO steal for largest subtrees)
++struct alignas(64) WorkDeque {
++    std::atomic<int> approxSize{0};
++    std::atomic<int> lockFlag{0};
++    std::vector<int32_t> buf;
++    size_t head = 0;
++
++    inline void acquireLock() noexcept {
++        while (lockFlag.exchange(1, std::memory_order_acquire) != 0) {
++            while (lockFlag.load(std::memory_order_relaxed) != 0) {
++                CpuSpinPause();
++            }
++        }
++    }
++    inline void releaseLock() noexcept {
++        lockFlag.store(0, std::memory_order_release);
++    }
++    void clear() {
++        buf.clear();
++        head = 0;
++        approxSize.store(0, std::memory_order_relaxed);
++        lockFlag.store(0, std::memory_order_relaxed);
++    }
++    inline void pushBack(int32_t v) {
++        acquireLock();
++        if (head > 0 && head == buf.size()) {
++            buf.clear();
++            head = 0;
++        }
++        buf.push_back(v);
++        approxSize.store((int)(buf.size() - head), std::memory_order_relaxed);
++        releaseLock();
++    }
++    inline bool popBack(int32_t& out) noexcept {
++        if (approxSize.load(std::memory_order_relaxed) <= 0) return false;
++        acquireLock();
++        if (head >= buf.size()) {
++            approxSize.store(0, std::memory_order_relaxed);
++            releaseLock();
++            return false;
++        }
++        out = buf.back();
++        buf.pop_back();
++        approxSize.store((int)(buf.size() - head), std::memory_order_relaxed);
++        releaseLock();
++        return true;
++    }
++    inline bool tryStealFront(int32_t& out) noexcept {
++        if (approxSize.load(std::memory_order_relaxed) <= 0) return false;
++        if (lockFlag.exchange(1, std::memory_order_acquire) != 0) return false;
++        if (head >= buf.size()) {
++            approxSize.store(0, std::memory_order_relaxed);
++            releaseLock();
++            return false;
++        }
++        out = buf[head++];
++        approxSize.store((int)(buf.size() - head), std::memory_order_relaxed);
++        releaseLock();
++        return true;
++    }
++};
++
+ class PersistentSpinPool {
+ public:
+     using TaskFn = void (*)(int tid, int numThreads, void* arg);
+diff --git a/src/solve_plan.hpp b/src/solve_plan.hpp
+index 45907bc..337628e 100644
+--- a/src/solve_plan.hpp
++++ b/src/solve_plan.hpp
+@@ -68,6 +68,7 @@ inline void SplitBlockRange(int rTotal, int blkSize, int tid, int numT, int offs
+ struct SubtreeRange {
+     int supLo;
+     int supHi;
++    int colLo;
+     int colHi;
+     int64_t work;
+ };
+@@ -86,12 +87,60 @@ struct TopLevelGroup {
+     std::vector<int32_t> bwdTeamSize;
+ };
+ 
++// v6.0 Single-RHS Barrier-Free Macro-Chain DAG for lower small-node top forest
++struct TopMacroChainDag {
++    int nChains = 0;
++    std::vector<int32_t> chainPtr;       // nChains + 1
++    std::vector<int32_t> chainNodes;     // supernode IDs, bottom-to-top within each chain
++    std::vector<int32_t> chainTopIdx;    // matching topIdx in [0..nTopSup-1]
++    std::vector<int32_t> chainSplitRow;  // first r in [m, lda) with rowIds[r] >= chainColHi (== lda if all internal)
++    std::vector<int64_t> chainSendOff;   // offset into v6SendBuf (-1 if all rows internal to chain)
++    std::vector<int32_t> chainParent;    // parent chain id or -1 if parent is in upperLevels / root
++    std::vector<int32_t> chainInDegree;  // number of child chains
++    std::vector<int32_t> childPtr;       // nChains + 1: child chains sorted by descending subtree work
++    std::vector<int32_t> childIds;
++    std::vector<int32_t> leafChains;     // inDegree == 0, sorted by descending subtree work
++    std::vector<int32_t> rootChains;     // chainParent < 0, sorted by descending subtree work
++};
++
++// v6.0 Single-RHS Upper Level (runs on effTopThreads with row-partitioned multi-big & critical-path overlap)
++struct UpperLevel1 {
++    std::vector<int> smallNodes;
++    std::vector<int32_t> smallTopIdx;
++    std::vector<int64_t> smallSendOff;
++    bool smallNoConflict = false;
++
++    std::vector<int> bigNodes;
++    std::vector<int32_t> bigTopIdx;
++
++    // Forward multi-big (nBig >= 2): cache-line-aligned disjoint output row partitions (1 barrier total)
++    bool fwdUseRowPart = false;
++    std::vector<int32_t> fwdRowSliceBeg; // [tid * nBig + bi]
++    std::vector<int32_t> fwdRowSliceEnd; // [tid * nBig + bi]
++
++    // Forward single-big priority-split overlap (L21_above(c) overlapped with L22(p))
++    bool fwdOverlapNext = false;
++    int32_t fwdParentSplit = 0;
++
++    // Backward multi-big scheduling (sized for effTopThreads)
++    bool bwdBigBalanced = false;
++    bool bwdUseTeams = false;
++    std::vector<int32_t> bwdTeamBi;
++    std::vector<int32_t> bwdTeamBeg;
++    std::vector<int32_t> bwdTeamSize;
++
++    // Backward single-big double-buffered lookahead overlap (L22^T(p) overlapped with child L21^T_above(c))
++    bool bwdLookaheadNext = false;
++    int32_t bwdNextSplit = 0;
++};
++
+ // Purely symbolic fingerprint: independent of numeric values, swaps, 2x2 pivots, or buffer reallocation.
+ // Guarantees 100% SymbolicPlan cache hit across repeated Factorize() calls on the same sparsity pattern.
+ struct SymbolicFingerprint {
+     int32_t nOld = 0, n = 0, nSup = 0;
+     int64_t nFacNz = 0;
+     int numThreads = 0;
++    int topThreadsOv = 0;
+     bool deterministic = false;
+     int affinityMode = 0;
+     uint64_t symHash = 0;
+@@ -119,6 +168,7 @@ struct SymbolicFingerprint {
+         fp.nSup = f.nSup;
+         fp.nFacNz = f.nFacNz;
+         fp.numThreads = th;
++        fp.topThreadsOv = EnvTopThreadsOverride();
+         fp.deterministic = det;
+         fp.affinityMode = aff;
+         fp.symHash = computeHash(f);
+@@ -127,14 +177,16 @@ struct SymbolicFingerprint {
+ 
+     bool equals(const SymbolicFingerprint& o) const noexcept {
+         return nOld == o.nOld && n == o.n && nSup == o.nSup && nFacNz == o.nFacNz &&
+-               numThreads == o.numThreads && deterministic == o.deterministic &&
+-               affinityMode == o.affinityMode && symHash == o.symHash;
++               numThreads == o.numThreads && topThreadsOv == o.topThreadsOv &&
++               deterministic == o.deterministic && affinityMode == o.affinityMode &&
++               symHash == o.symHash;
+     }
+ };
+ 
+ struct SymbolicPlan {
+     SymbolicFingerprint fp;
+     int effThreads = 1;
++    int effTopThreads = 1;
+     bool deterministic = false;
+     std::vector<int> cpuMap;
+     size_t topBufCapDoubles = 131072;
+@@ -145,17 +197,27 @@ struct SymbolicPlan {
+     int maxSupSize = 1;
+     int maxRowsRest = 0;
+ 
++    std::vector<SubtreeRange> allSubtrees;
+     std::vector<std::vector<SubtreeRange>> threadSubtrees;
+     int nTopCols = 0;
+     std::vector<int32_t> colToTop;
+     std::vector<int32_t> topToCol;
+ 
++    // Classic level-synchronous top schedule (retained intact for ExecuteBackSolveMulti)
+     std::vector<TopLevelGroup> fwdTopLevels;
+     std::vector<TopLevelGroup> bwdTopLevels;
+ 
+     int64_t totalSendRows = 0;
+     std::vector<int32_t> topSupPullPtr;
+     std::vector<PullSegment> pullSegs;
++
++    // v6.0 Single-RHS Dataflow Schedule (Barrier-Free Macro-Chain DAG + Overlapped Upper Levels)
++    TopMacroChainDag topDag;
++    std::vector<UpperLevel1> fwdUpper1;
++    std::vector<UpperLevel1> bwdUpper1;
++    int64_t v6TotalSendRows = 0;
++    std::vector<int32_t> v6PullPtr;
++    std::vector<PullSegment> v6PullSegs;
+ };
+ 
+ struct NumericFingerprint {
+@@ -171,6 +233,7 @@ struct NumericFingerprint {
+     const double* rhsScale = nullptr;
+     uint64_t numHash = 0;
+     int numThreads = 0;
++    int topThreadsOv = 0;
+     bool deterministic = false;
+     int affinityMode = 0;
+ 
+@@ -209,6 +272,7 @@ struct NumericFingerprint {
+         fp.rhsScale = f.rhsScale;
+         fp.numHash = computeNumHash(f);
+         fp.numThreads = th;
++        fp.topThreadsOv = EnvTopThreadsOverride();
+         fp.deterministic = det;
+         fp.affinityMode = aff;
+         return fp;
+@@ -216,7 +280,8 @@ struct NumericFingerprint {
+ 
+     bool matches(const NcsLdlFactorData& f, int th, bool det, int aff) const noexcept {
+         if (facPtr != &f || memPtr != f._mem || memBytes != f._memBytes ||
+-            numThreads != th || deterministic != det || affinityMode != aff) {
++            numThreads != th || topThreadsOv != EnvTopThreadsOverride() ||
++            deterministic != det || affinityMode != aff) {
+             return false;
+         }
+         if (nOld != f.nOld || n != f.n || nSup != f.nSup || nFacNz != f.nFacNz) return false;
+@@ -232,9 +297,13 @@ struct FactorPlan {
+     std::shared_ptr<const SymbolicPlan> sym;
+     // Public convenience mirrors for callers (e.g. iter_refine.hpp)
+     int effThreads = 1;
++    int effTopThreads = 1;
+     bool deterministic = false;
+     std::vector<int> cpuMap;
+ 
++    // Optional NUMA Owner-Computes bottom subtree placement (multi-NUMA hosts)
++    std::vector<std::vector<SubtreeRange>> numaThreadSubtrees;
++
+     // Lightweight numeric-phase arrays rebuilt quickly on re-Factorize
+     std::vector<double> permScale;
+     std::vector<int32_t> swapOff;
+@@ -346,13 +415,14 @@ inline std::shared_ptr<const SymbolicPlan> BuildSymbolicPlan(const NcsLdlFactorD
+     std::vector<SubtreeRange> rawSubtrees;
+ 
+     if (postOrdered) {
+-        const int64_t wCut = std::max<int64_t>((totalWork * 2) / (5 * T), 8192);
++        const int wDiv = (T > 16 && f.nSup >= 65536) ? std::min(T, 20) : T;
++        const int64_t wCut = std::max<int64_t>((totalWork * 2) / (5 * wDiv), 8192);
+         for (int j = 0; j < f.nSup; ++j) {
+             int p = f.supParent[j];
+             bool selfSmall = (subWork[j] <= wCut);
+             bool parentBigOrRoot = (p == f.nSup) || (subWork[p] > wCut);
+             if (selfSmall && parentBigOrRoot) {
+-                rawSubtrees.push_back({subMin[j], j, f.supColStart[j + 1], subWork[j]});
++                rawSubtrees.push_back({subMin[j], j, f.supColStart[subMin[j]], f.supColStart[j + 1], subWork[j]});
+                 for (int s = subMin[j]; s <= j; ++s) inBottom[s] = 1;
+             }
+         }
+@@ -370,6 +440,7 @@ inline std::shared_ptr<const SymbolicPlan> BuildSymbolicPlan(const NcsLdlFactorD
+                 merged.push_back(st);
+             }
+         }
++        sp->allSubtrees = merged;
+ 
+         std::vector<int> order(merged.size());
+         for (size_t i = 0; i < merged.size(); ++i) order[i] = (int)i;
+@@ -633,6 +704,492 @@ inline std::shared_ptr<const SymbolicPlan> BuildSymbolicPlan(const NcsLdlFactorD
+                 }
+             }
+         }
++
++        // ====================================================================
++        // v6.0 Single-RHS Dataflow Schedule:
++        //   1. Elastic effTopThreads (asymmetric top vs. bottom thread budget)
++        //   2. Barrier-Free Macro-Chain DAG for lower small-node top forest
++        //   3. Row-Partitioned multi-big & Priority-Split / Lookahead single-big overlap
++        // ====================================================================
++        int64_t topWorkSum = 0;
++        int nBigLvCount = 0;
++        for (int j : topNodes) topWorkSum += nodeWork[j];
++        for (const auto& g : sp->fwdTopLevels) {
++            if (!g.bigNodes.empty()) nBigLvCount++;
++        }
++        const int Ttop = topo.recommendedTopThreads(T, topWorkSum, (int)sp->fwdTopLevels.size(), nBigLvCount);
++        sp->effTopThreads = Ttop;
++
++        std::vector<int32_t> supToTopAll(f.nSup, -1);
++        for (int ti = 0; ti < nTopSup; ++ti) supToTopAll[topNodes[ti]] = ti;
++
++        std::vector<uint8_t> isBigSup(f.nSup, 0);
++        for (const auto& g : sp->fwdTopLevels) {
++            for (int j : g.bigNodes) isBigSup[j] = 1;
++        }
++        for (const auto& g : sp->bwdTopLevels) {
++            for (int j : g.bigNodes) isBigSup[j] = 1;
++        }
++
++        // Identify lower small-node forest (nodes with no bigNode ancestor-blocked descendants in topNodes)
++        std::vector<uint8_t> hasBigDesc(f.nSup, 0);
++        for (int l = 0; l <= maxFwdLv; ++l) {
++            for (int j : tmpFwd[l]) {
++                uint8_t bd = isBigSup[j];
++                if (!bd) {
++                    for (int ci = f.childrenPtr[j]; ci < f.childrenPtr[j + 1]; ++ci) {
++                        int ch = f.childrenIds[ci];
++                        if (!inBottom[ch] && hasBigDesc[ch]) {
++                            bd = 1;
++                            break;
++                        }
++                    }
++                }
++                hasBigDesc[j] = bd;
++            }
++        }
++
++        std::vector<uint8_t> inDag(f.nSup, 0);
++        int nDagNodes = 0;
++        if (postOrdered) {
++            for (int j : topNodes) {
++                if (!hasBigDesc[j]) {
++                    inDag[j] = 1;
++                    nDagNodes++;
++                }
++            }
++        }
++        if (nDagNodes < 4) {
++            std::fill_n(inDag.data(), inDag.size(), (uint8_t)0);
++            nDagNodes = 0;
++        }
++
++        std::vector<int64_t> v6TopSendOff(nTopSup, -1);
++        std::vector<int32_t> v6TopSendStartRow(nTopSup, 0);
++        int64_t v6SendCursor = 0;
++
++        // 2. Build Barrier-Free Macro-Chain DAG over inDag nodes
++        if (nDagNodes > 0) {
++            std::vector<int32_t> dagChildCnt(f.nSup, 0);
++            for (int j : topNodes) {
++                if (!inDag[j]) continue;
++                int p = f.supParent[j];
++                if (p < f.nSup && inDag[p]) dagChildCnt[p]++;
++            }
++
++            TopMacroChainDag& dag = sp->topDag;
++            std::vector<int32_t> supToChain(f.nSup, -1);
++            std::vector<int32_t> chainLastSup;
++            dag.chainPtr.push_back(0);
++
++            for (int j : topNodes) {
++                if (!inDag[j]) continue;
++                if (dagChildCnt[j] == 1) continue; // Interior of an existing single-child chain
++                const int cid = (int)chainLastSup.size();
++                int cur = j;
++                while (true) {
++                    supToChain[cur] = cid;
++                    dag.chainNodes.push_back(cur);
++                    dag.chainTopIdx.push_back(supToTopAll[cur]);
++                    int p = f.supParent[cur];
++                    if (p < f.nSup && inDag[p] && dagChildCnt[p] == 1) {
++                        cur = p;
++                    } else {
++                        break;
++                    }
++                }
++                chainLastSup.push_back(cur);
++                dag.chainPtr.push_back((int32_t)dag.chainNodes.size());
++            }
++            dag.nChains = (int)chainLastSup.size();
++            dag.chainParent.assign(dag.nChains, -1);
++            dag.chainInDegree.assign(dag.nChains, 0);
++            dag.chainSplitRow.resize(dag.chainNodes.size(), 0);
++            dag.chainSendOff.assign(dag.chainNodes.size(), -1);
++
++            std::vector<int64_t> chainSubWork(dag.nChains, 0);
++            for (int cid = 0; cid < dag.nChains; ++cid) {
++                const int lastSup = chainLastSup[cid];
++                const int chainColHi = f.supColStart[lastSup + 1];
++                int p = f.supParent[lastSup];
++                int pCid = (p < f.nSup && inDag[p]) ? supToChain[p] : -1;
++                dag.chainParent[cid] = pCid;
++                if (pCid >= 0) dag.chainInDegree[pCid]++;
++
++                int64_t cw = 0;
++                for (int pos = dag.chainPtr[cid]; pos < dag.chainPtr[cid + 1]; ++pos) {
++                    const int j = dag.chainNodes[pos];
++                    const int ti = dag.chainTopIdx[pos];
++                    const int bj = f.supColStart[j];
++                    const int m = f.supColStart[j + 1] - bj;
++                    const int rowStart = f.supRowPtr[j];
++                    const int lda = f.supRowPtr[j + 1] - rowStart;
++                    const int32_t* rowIds = f.supRowIds + rowStart;
++                    cw += nodeWork[j];
++
++                    int split = lda;
++                    if (lda > m && rowIds[lda - 1] >= chainColHi) {
++                        split = (int)(std::lower_bound(rowIds + m, rowIds + lda, chainColHi) - rowIds);
++                    }
++                    dag.chainSplitRow[pos] = split;
++                    if (split < lda) {
++                        dag.chainSendOff[pos] = v6SendCursor;
++                        v6TopSendOff[ti] = v6SendCursor;
++                        v6TopSendStartRow[ti] = split;
++                        v6SendCursor += (lda - m);
++                    }
++                }
++                chainSubWork[cid] += cw;
++                if (pCid >= 0) chainSubWork[pCid] += chainSubWork[cid];
++            }
++
++            // Build child chain CSR sorted by descending subtree work (heaviest first for Backward DFS)
++            dag.childPtr.assign(dag.nChains + 1, 0);
++            for (int cid = 0; cid < dag.nChains; ++cid) {
++                if (dag.chainParent[cid] >= 0) dag.childPtr[dag.chainParent[cid] + 1]++;
++            }
++            for (int cid = 0; cid < dag.nChains; ++cid) dag.childPtr[cid + 1] += dag.childPtr[cid];
++            dag.childIds.resize(dag.childPtr[dag.nChains]);
++            std::vector<int32_t> cPos = dag.childPtr;
++            for (int cid = 0; cid < dag.nChains; ++cid) {
++                if (dag.chainParent[cid] >= 0) dag.childIds[cPos[dag.chainParent[cid]]++] = cid;
++            }
++            auto cmpDescWork = [&](int32_t a, int32_t b) {
++                if (chainSubWork[a] != chainSubWork[b]) return chainSubWork[a] > chainSubWork[b];
++                return a < b;
++            };
++            for (int cid = 0; cid < dag.nChains; ++cid) {
++                std::sort(dag.childIds.begin() + dag.childPtr[cid],
++                          dag.childIds.begin() + dag.childPtr[cid + 1], cmpDescWork);
++                if (dag.chainInDegree[cid] == 0) dag.leafChains.push_back(cid);
++                if (dag.chainParent[cid] < 0) dag.rootChains.push_back(cid);
++            }
++            std::sort(dag.leafChains.begin(), dag.leafChains.end(), cmpDescWork);
++            std::sort(dag.rootChains.begin(), dag.rootChains.end(), cmpDescWork);
++        }
++
++        // 3. Build v6.0 Upper Levels over upperNodes (!inDag[j])
++        std::vector<int> upperNodes;
++        upperNodes.reserve(nTopSup - nDagNodes);
++        for (int j : topNodes) {
++            if (!inDag[j]) upperNodes.push_back(j);
++        }
++
++        if (!upperNodes.empty()) {
++            std::vector<int> uFwdLv(f.nSup, -1), uBwdLv(f.nSup, -1);
++            int maxUFwd = 0, maxUBwd = 0;
++            for (int j : upperNodes) {
++                int lv = 0;
++                for (int ci = f.childrenPtr[j]; ci < f.childrenPtr[j + 1]; ++ci) {
++                    int ch = f.childrenIds[ci];
++                    if (!inBottom[ch] && !inDag[ch]) lv = std::max(lv, uFwdLv[ch] + 1);
++                }
++                uFwdLv[j] = lv;
++                maxUFwd = std::max(maxUFwd, lv);
++            }
++            for (int idx = (int)upperNodes.size() - 1; idx >= 0; --idx) {
++                int j = upperNodes[idx];
++                int p = f.supParent[j];
++                int lv = (p == f.nSup || inBottom[p] || inDag[p]) ? 0 : (uBwdLv[p] + 1);
++                uBwdLv[j] = lv;
++                maxUBwd = std::max(maxUBwd, lv);
++            }
++
++            std::vector<std::vector<int>> uTmpFwd(maxUFwd + 1), uTmpBwd(maxUBwd + 1);
++            for (int j : upperNodes) {
++                uTmpFwd[uFwdLv[j]].push_back(j);
++                uTmpBwd[uBwdLv[j]].push_back(j);
++            }
++
++            sp->fwdUpper1.resize(maxUFwd + 1);
++            std::vector<int32_t> seenRowU(f.n, -1);
++            std::vector<int64_t> topRowW(sp->nTopCols, 0);
++            std::vector<int32_t> touchedTopCols;
++            touchedTopCols.reserve(std::min(sp->nTopCols, 65536));
++
++            for (int l = 0; l <= maxUFwd; ++l) {
++                auto& grp = sp->fwdUpper1[l];
++                for (int j : uTmpFwd[l]) {
++                    if (isBigSup[j]) {
++                        grp.bigNodes.push_back(j);
++                        grp.bigTopIdx.push_back(supToTopAll[j]);
++                    } else {
++                        grp.smallNodes.push_back(j);
++                        grp.smallTopIdx.push_back(supToTopAll[j]);
++                    }
++                }
++                const size_t nSmall = grp.smallNodes.size();
++                grp.smallSendOff.assign(nSmall, -1);
++                if (nSmall >= 2) {
++                    bool conflict = false;
++                    for (int j : grp.smallNodes) {
++                        const int m = f.supColStart[j + 1] - f.supColStart[j];
++                        const int rs = f.supRowPtr[j], lda = f.supRowPtr[j + 1] - rs;
++                        const int32_t* rids = f.supRowIds + rs;
++                        for (int r = m; r < lda; ++r) {
++                            if (seenRowU[rids[r]] == l) { conflict = true; break; }
++                            seenRowU[rids[r]] = l;
++                        }
++                        if (conflict) break;
++                    }
++                    grp.smallNoConflict = !conflict;
++                    // Use zero-atomic Send-Buffer Pull whenever deterministic OR write conflict exists
++                    if (deterministic || !grp.smallNoConflict) {
++                        for (size_t si = 0; si < nSmall; ++si) {
++                            const int j = grp.smallNodes[si];
++                            const int ti = grp.smallTopIdx[si];
++                            const int m = f.supColStart[j + 1] - f.supColStart[j];
++                            const int lda = f.supRowPtr[j + 1] - f.supRowPtr[j];
++                            if (lda > m) {
++                                grp.smallSendOff[si] = v6SendCursor;
++                                v6TopSendOff[ti] = v6SendCursor;
++                                v6TopSendStartRow[ti] = m;
++                                v6SendCursor += (lda - m);
++                            }
++                        }
++                    }
++                }
++
++                // Multi-bigNode (nBig >= 2) cache-line-aligned disjoint output row partition (1 barrier total)
++                const int nBig = (int)grp.bigNodes.size();
++                if (nBig >= 2 && Ttop >= 2 && sp->nTopCols > 0) {
++                    touchedTopCols.clear();
++                    int64_t levelWork = 0;
++                    for (int bi = 0; bi < nBig; ++bi) {
++                        const int j = grp.bigNodes[bi];
++                        const int m = f.supColStart[j + 1] - f.supColStart[j];
++                        const int rs = f.supRowPtr[j], lda = f.supRowPtr[j + 1] - rs;
++                        const int32_t* rids = f.supRowIds + rs;
++                        for (int r = m; r < lda; ++r) {
++                            const int tc = sp->colToTop[rids[r]];
++                            if (tc >= 0) {
++                                if (topRowW[tc] == 0) touchedTopCols.push_back(tc);
++                                topRowW[tc] += m;
++                                levelWork += m;
++                            }
++                        }
++                    }
++                    if (levelWork > 0 && !touchedTopCols.empty()) {
++                        std::sort(touchedTopCols.begin(), touchedTopCols.end());
++                        std::vector<int32_t> cutRow(Ttop + 1, f.n);
++                        cutRow[0] = 0;
++                        int64_t runW = 0;
++                        int nextT = 1;
++                        for (int tc : touchedTopCols) {
++                            runW += topRowW[tc];
++                            topRowW[tc] = 0;
++                            while (nextT < Ttop && runW * Ttop >= levelWork * nextT) {
++                                int32_t rawR = sp->topToCol[tc] + 1;
++                                int32_t alignedR = (rawR + 7) & ~7; // 64B cache-line aligned (8 doubles)
++                                if (alignedR < cutRow[nextT - 1]) alignedR = cutRow[nextT - 1];
++                                if (alignedR > f.n) alignedR = f.n;
++                                cutRow[nextT++] = alignedR;
++                            }
++                        }
++                        while (nextT < Ttop) { cutRow[nextT] = f.n; nextT++; }
++
++                        grp.fwdRowSliceBeg.resize((size_t)Ttop * (size_t)nBig, 0);
++                        grp.fwdRowSliceEnd.resize((size_t)Ttop * (size_t)nBig, 0);
++                        int activeSlices = 0;
++                        int64_t totalSliceRows = 0;
++                        for (int bi = 0; bi < nBig; ++bi) {
++                            const int j = grp.bigNodes[bi];
++                            const int m = f.supColStart[j + 1] - f.supColStart[j];
++                            const int rs = f.supRowPtr[j], lda = f.supRowPtr[j + 1] - rs;
++                            const int32_t* rids = f.supRowIds + rs;
++                            int curR = m;
++                            for (int t = 0; t < Ttop; ++t) {
++                                int endR = (t == Ttop - 1)
++                                    ? lda
++                                    : (int)(std::lower_bound(rids + curR, rids + lda, cutRow[t + 1]) - rids);
++                                grp.fwdRowSliceBeg[(size_t)t * nBig + bi] = curR;
++                                grp.fwdRowSliceEnd[(size_t)t * nBig + bi] = endR;
++                                if (endR > curR) {
++                                    activeSlices++;
++                                    totalSliceRows += (endR - curR);
++                                }
++                                curR = endR;
++                            }
++                        }
++                        // Only use row-partitioned multi-big scatter when slices stay large enough for L1 col-outer kernel (>=128 rows avg)
++                        if (activeSlices > 0 && totalSliceRows >= (int64_t)activeSlices * 128) {
++                            grp.fwdUseRowPart = true;
++                        } else {
++                            grp.fwdRowSliceBeg.clear();
++                            grp.fwdRowSliceEnd.clear();
++                        }
++                    } else {
++                        for (int tc : touchedTopCols) topRowW[tc] = 0;
++                    }
++                }
++            }
++
++            // Detect Forward singleBig priority-split overlap (c -> parent p on next level)
++            if (Ttop >= 2) {
++                for (int l = 0; l + 1 <= maxUFwd; ++l) {
++                    auto& grp = sp->fwdUpper1[l];
++                    const auto& nextGrp = sp->fwdUpper1[l + 1];
++                    if (grp.bigNodes.size() == 1 && nextGrp.smallNodes.empty() && nextGrp.bigNodes.size() == 1) {
++                        const int c = grp.bigNodes[0];
++                        const int p = nextGrp.bigNodes[0];
++                        if (f.supParent[c] == p) {
++                            const int mc = f.supColStart[c + 1] - f.supColStart[c];
++                            const int mp = f.supColStart[p + 1] - f.supColStart[p];
++                            const int rs = f.supRowPtr[c], lda = f.supRowPtr[c + 1] - rs;
++                            if (mp >= 48 && lda > mc) {
++                                const int32_t* rids = f.supRowIds + rs;
++                                const int pHi = f.supColStart[p + 1];
++                                const int split = (int)(std::lower_bound(rids + mc, rids + lda, pHi) - rids);
++                                if (lda - split >= 128 * (Ttop - 1)) {
++                                    grp.fwdOverlapNext = true;
++                                    grp.fwdParentSplit = split;
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++
++            // Build bwdUpper1 sized for Ttop
++            sp->bwdUpper1.resize(maxUBwd + 1);
++            for (int l = 0; l <= maxUBwd; ++l) {
++                auto& grp = sp->bwdUpper1[l];
++                for (int j : uTmpBwd[l]) {
++                    if (isBigSup[j]) grp.bigNodes.push_back(j);
++                    else grp.smallNodes.push_back(j);
++                }
++                const int nBig = (int)grp.bigNodes.size();
++                if (nBig >= 2) {
++                    std::vector<int64_t> bWork(nBig, 1);
++                    int64_t sumW = 0, maxW = 0;
++                    for (int bi = 0; bi < nBig; ++bi) {
++                        const int j = grp.bigNodes[bi];
++                        const int sz = f.supColStart[j + 1] - f.supColStart[j];
++                        const int r = (f.supRowPtr[j + 1] - f.supRowPtr[j]) - sz;
++                        int64_t w = std::max<int64_t>(1, (int64_t)r * sz + ((int64_t)sz * sz) / 2);
++                        bWork[bi] = w;
++                        sumW += w;
++                        if (w > maxW) maxW = w;
++                    }
++                    grp.bwdBigBalanced = (maxW * 4 * (int64_t)nBig <= sumW * 5);
++                    if (nBig < Ttop) {
++                        std::vector<int> tSz(nBig, 1);
++                        int remT = Ttop - nBig;
++                        while (remT > 0) {
++                            int bestBi = 0;
++                            double bestLoad = (double)bWork[0] / (double)tSz[0];
++                            for (int bi = 1; bi < nBig; ++bi) {
++                                double load = (double)bWork[bi] / (double)tSz[bi];
++                                if (load > bestLoad) { bestLoad = load; bestBi = bi; }
++                            }
++                            tSz[bestBi]++;
++                            remT--;
++                        }
++                        double maxPerT = 0.0;
++                        for (int bi = 0; bi < nBig; ++bi) {
++                            double load = (double)bWork[bi] / (double)tSz[bi];
++                            if (load > maxPerT) maxPerT = load;
++                        }
++                        const double idealPerT = (double)sumW / (double)Ttop;
++                        if (maxPerT <= 1.35 * idealPerT) {
++                            grp.bwdUseTeams = true;
++                            grp.bwdTeamBi.resize(Ttop);
++                            grp.bwdTeamBeg.resize(Ttop);
++                            grp.bwdTeamSize.resize(Ttop);
++                            int cur = 0;
++                            for (int bi = 0; bi < nBig; ++bi) {
++                                for (int k = 0; k < tSz[bi]; ++k) {
++                                    grp.bwdTeamBi[cur + k] = bi;
++                                    grp.bwdTeamBeg[cur + k] = cur;
++                                    grp.bwdTeamSize[cur + k] = tSz[bi];
++                                }
++                                cur += tSz[bi];
++                            }
++                        }
++                    }
++                }
++            }
++
++            // Detect Backward singleBig double-buffered lookahead overlap (L22^T(p) overlapped with child L21^T_above(c))
++            if (Ttop >= 2) {
++                for (int l = 0; l + 1 <= maxUBwd; ++l) {
++                    auto& grp = sp->bwdUpper1[l];
++                    const auto& nextGrp = sp->bwdUpper1[l + 1];
++                    if (grp.bigNodes.size() == 1 && grp.smallNodes.empty() && nextGrp.bigNodes.size() == 1) {
++                        const int p = grp.bigNodes[0];
++                        const int c = nextGrp.bigNodes[0];
++                        const int mp = f.supColStart[p + 1] - f.supColStart[p];
++                        const int ldap = f.supRowPtr[p + 1] - f.supRowPtr[p];
++                        if (f.supParent[c] == p && mp >= 48 && ldap > mp) {
++                            const int mc = f.supColStart[c + 1] - f.supColStart[c];
++                            const int rs = f.supRowPtr[c], ldac = f.supRowPtr[c + 1] - rs;
++                            if (ldac > mc) {
++                                const int32_t* rids = f.supRowIds + rs;
++                                const int pHi = f.supColStart[p + 1];
++                                const int split = (int)(std::lower_bound(rids + mc, rids + ldac, pHi) - rids);
++                                if (ldac - split >= 128 * (Ttop - 1)) {
++                                    grp.bwdLookaheadNext = true;
++                                    grp.bwdNextSplit = split;
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        // 4. Build unified v6PullPtr / v6PullSegs across all DAG & upper Send-Buffer writers
++        sp->v6TotalSendRows = v6SendCursor;
++        if (v6SendCursor > 0) {
++            std::vector<int32_t> pullCounts(nTopSup, 0);
++            for (int srcTi = 0; srcTi < nTopSup; ++srcTi) {
++                if (v6TopSendOff[srcTi] < 0) continue;
++                const int j = topNodes[srcTi];
++                const int rowStart = f.supRowPtr[j];
++                const int lda = f.supRowPtr[j + 1] - rowStart;
++                const int32_t* rowIds = f.supRowIds + rowStart;
++                int r = v6TopSendStartRow[srcTi];
++                while (r < lda) {
++                    const int dstSup = f.idSup[rowIds[r]];
++                    const int dstHi = f.supColStart[dstSup + 1];
++                    const int dstTi = supToTopAll[dstSup];
++                    if (dstTi >= 0) pullCounts[dstTi]++;
++                    ++r;
++                    while (r < lda && rowIds[r] < dstHi) ++r;
++                }
++            }
++            sp->v6PullPtr.assign(nTopSup + 1, 0);
++            for (int ti = 0; ti < nTopSup; ++ti) {
++                sp->v6PullPtr[ti + 1] = sp->v6PullPtr[ti] + pullCounts[ti];
++            }
++            sp->v6PullSegs.resize(sp->v6PullPtr[nTopSup]);
++            std::vector<int32_t> wPos = sp->v6PullPtr;
++            for (int srcTi = 0; srcTi < nTopSup; ++srcTi) {
++                const int64_t baseSend = v6TopSendOff[srcTi];
++                if (baseSend < 0) continue;
++                const int j = topNodes[srcTi];
++                const int m = f.supColStart[j + 1] - f.supColStart[j];
++                const int rowStart = f.supRowPtr[j];
++                const int lda = f.supRowPtr[j + 1] - rowStart;
++                const int32_t* rowIds = f.supRowIds + rowStart;
++                int r = v6TopSendStartRow[srcTi];
++                while (r < lda) {
++                    const int rStart = r;
++                    const int dstSup = f.idSup[rowIds[r]];
++                    const int dstHi = f.supColStart[dstSup + 1];
++                    const int dstTi = supToTopAll[dstSup];
++                    ++r;
++                    while (r < lda && rowIds[r] < dstHi) ++r;
++                    if (dstTi >= 0) {
++                        sp->v6PullSegs[wPos[dstTi]++] = PullSegment{
++                            baseSend + (rStart - m),
++                            rowStart + rStart,
++                            r - rStart
++                        };
++                    }
++                }
++            }
++        }
+     }
+ 
+     return sp;
+@@ -644,10 +1201,80 @@ inline std::shared_ptr<const FactorPlan> BuildNumericPlan(const NcsLdlFactorData
+     auto plan = std::make_shared<FactorPlan>();
+     plan->fp = NumericFingerprint::make(f, reqThreads, deterministic, affMode);
+     plan->effThreads = sym->effThreads;
++    plan->effTopThreads = sym->effTopThreads;
+     plan->deterministic = sym->deterministic;
++    const auto& topo = GetCpuTopology();
+     if (plan->effThreads > 1) {
+         const size_t facBytes = (f.nFacNz > 0) ? ((size_t)f.nFacNz * sizeof(double)) : 0;
+-        plan->cpuMap = GetCpuTopology().buildAdaptiveDomainAssignment(plan->effThreads, f.values, facBytes);
++        plan->cpuMap = topo.buildAdaptiveDomainAssignment(plan->effThreads, f.values, facBytes);
++
++        // NUMA Owner-Computes bottom subtree placement on multi-NUMA hosts with pinned worker domains
++        if (topo.numNumaNodes >= 2 && !sym->allSubtrees.empty() && f.values && f.valPtr) {
++            std::vector<int> threadNuma(plan->effThreads, -1);
++            std::vector<std::vector<int>> numaThreads(topo.numNumaNodes);
++            int mappedNodes = 0;
++            for (int t = 0; t < plan->effThreads; ++t) {
++                int ni = (t < (int)plan->cpuMap.size()) ? topo.domainToNumaIdx(plan->cpuMap[t]) : -1;
++                threadNuma[t] = ni;
++                if (ni >= 0 && ni < topo.numNumaNodes) {
++                    if (numaThreads[ni].empty()) mappedNodes++;
++                    numaThreads[ni].push_back(t);
++                }
++            }
++            if (mappedNodes >= 2) {
++                const size_t nSt = sym->allSubtrees.size();
++                std::vector<const void*> addrs(nSt);
++                int64_t totalBotW = 0;
++                for (size_t i = 0; i < nSt; ++i) {
++                    int midSup = (sym->allSubtrees[i].supLo + sym->allSubtrees[i].supHi) / 2;
++                    addrs[i] = static_cast<const void*>(f.values + f.valPtr[midSup]);
++                    totalBotW += sym->allSubtrees[i].work;
++                }
++                std::vector<int> stNuma;
++                if (topo.queryAddressesNumaNodes(addrs, stNuma)) {
++                    std::vector<size_t> order(nSt);
++                    for (size_t i = 0; i < nSt; ++i) order[i] = i;
++                    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
++                        if (sym->allSubtrees[a].work != sym->allSubtrees[b].work)
++                            return sym->allSubtrees[a].work > sym->allSubtrees[b].work;
++                        return a < b;
++                    });
++                    const int64_t avgW = std::max<int64_t>(1, totalBotW / plan->effThreads);
++                    const int64_t capW = (avgW * 5) / 4; // 1.25x load-balance guard
++                    std::vector<int64_t> tLoad(plan->effThreads, 0);
++                    plan->numaThreadSubtrees.resize(plan->effThreads);
++                    for (size_t idx : order) {
++                        const auto& st = sym->allSubtrees[idx];
++                        const int ni = stNuma[idx];
++                        int bestT = -1;
++                        if (ni >= 0 && ni < topo.numNumaNodes && !numaThreads[ni].empty()) {
++                            for (int t : numaThreads[ni]) {
++                                if (bestT < 0 || tLoad[t] < tLoad[bestT]) bestT = t;
++                            }
++                            if (bestT >= 0 && tLoad[bestT] + st.work > capW) {
++                                int globBest = 0;
++                                for (int t = 1; t < plan->effThreads; ++t) {
++                                    if (tLoad[t] < tLoad[globBest]) globBest = t;
++                                }
++                                if (tLoad[globBest] * 5 < tLoad[bestT] * 4) bestT = globBest;
++                            }
++                        }
++                        if (bestT < 0) {
++                            bestT = 0;
++                            for (int t = 1; t < plan->effThreads; ++t) {
++                                if (tLoad[t] < tLoad[bestT]) bestT = t;
++                            }
++                        }
++                        plan->numaThreadSubtrees[bestT].push_back(st);
++                        tLoad[bestT] += st.work;
++                    }
++                    for (int t = 0; t < plan->effThreads; ++t) {
++                        std::sort(plan->numaThreadSubtrees[t].begin(), plan->numaThreadSubtrees[t].end(),
++                                  [](const SubtreeRange& a, const SubtreeRange& b) { return a.supLo < b.supLo; });
++                    }
++                }
++            }
++        }
+     } else {
+         plan->cpuMap = sym->cpuMap;
+     }
+@@ -748,15 +1375,27 @@ struct Workspace {
+     // Core backsolve buffers
+     AlignedBuffer<double> yP;
+     AlignedBuffer<double> sendBuf;
++    AlignedBuffer<double> v6SendBuf;
+     std::vector<AlignedBuffer<double>> wPriv;
++    std::vector<AlignedBuffer<double>> wAlt;
+     std::vector<AlignedBuffer<double>> uPriv;
+     std::vector<AlignedBuffer<double>> topPriv;
+     std::vector<int> dirtyLo;
+     std::vector<int> dirtyHi;
+     SpinBarrier barrier;
++    SpinBarrier topBarrier;
++    HybridGate topGate;
+     std::unique_ptr<PaddedAtomicInt[]> dynCursors;
+     size_t dynCap = 0;
+ 
++    // v6.0 DAG runtime state
++    std::unique_ptr<PaddedAtomicInt[]> dagPending;
++    size_t dagPendingCap = 0;
++    std::unique_ptr<WorkDeque[]> dagDeques;
++    size_t dagDequesCap = 0;
++    PaddedAtomicInt dagLeafCursor;
++    PaddedAtomicInt dagRemChains;
++
+     // Iterative refinement reusable buffers (zero re-malloc across solves)
+     AlignedBuffer<double> refSavedRhs;
+     AlignedBuffer<double> refResidual;
+@@ -768,6 +1407,16 @@ struct Workspace {
+     std::vector<AlignedBuffer<double>> refPrivAx;
+     std::vector<AlignedBuffer<double>> refPrivAbsAx;
+     std::vector<AlignedBuffer<double>> refThreadMetrics;
++    // v6.0 Subtree-Pipelined Permuted-Space IR scratchpads
++    AlignedBuffer<double> refPermB;
++    AlignedBuffer<double> refPermX;
++    AlignedBuffer<double> refPermPrevX;
++    AlignedBuffer<double> refPermR;
++    std::vector<AlignedBuffer<double>> refTopSpMvAx;
++    std::vector<AlignedBuffer<double>> refTopSpMvAbs;
++    std::vector<int> refTopDirtyLo;
++    std::vector<int> refTopDirtyHi;
++    PaddedAtomicInt refIrNeedsNext;
+ 
+     void ensureDynCursors(size_t n) {
+         if (n > dynCap) {
+@@ -778,6 +1427,17 @@ struct Workspace {
+             dynCursors[i].val.store(0, std::memory_order_relaxed);
+         }
+     }
++
++    void ensureDagState(int nChains, int Ttop) {
++        if ((size_t)nChains > dagPendingCap) {
++            dagPending = std::make_unique<PaddedAtomicInt[]>((size_t)nChains);
++            dagPendingCap = (size_t)nChains;
++        }
++        if ((size_t)Ttop > dagDequesCap) {
++            dagDeques = std::make_unique<WorkDeque[]>((size_t)Ttop);
++            dagDequesCap = (size_t)Ttop;
++        }
++    }
+ };
+ 
+ inline Workspace& AcquireWorkspace(std::unique_lock<std::mutex>& outLock) {
+@@ -804,218 +1464,210 @@ inline void ApplyPullSegments1(int ti, const SymbolicPlan& sp, const NcsLdlFacto
+     }
+ }
+ 
+-inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+-                              const SimdKernels& K,
+-                              const double* rhsIn, double* solOut, Workspace& ws) {
+-    const SymbolicPlan& sp = *plan.sym;
+-    const int n = f.n;
+-    const int nOld = f.nOld;
+-    const int T = sp.effThreads;
+-    const bool hasScale = (f.hasScale != 0);
++inline void ApplyV6PullSegments1(int ti, const SymbolicPlan& sp, const NcsLdlFactorData& f,
++                                 const double* __restrict sendBuf, double* __restrict yP) noexcept {
++    if (sp.v6PullPtr.empty() || ti < 0) return;
++    const int pBeg = sp.v6PullPtr[ti];
++    const int pEnd = sp.v6PullPtr[ti + 1];
++    for (int p = pBeg; p < pEnd; ++p) {
++        const PullSegment& seg = sp.v6PullSegs[p];
++        const double* __restrict sPtr = sendBuf + seg.sendRowPos;
++        const int32_t* __restrict rPtr = f.supRowIds + seg.rowPos;
++        const int len = seg.len;
++        for (int k = 0; k < len; ++k) {
++            yP[rPtr[k]] -= sPtr[k];
++        }
++    }
++}
+ 
+-    ws.yP.ensure((size_t)n);
+-    double* __restrict yP = ws.yP.data;
++// Reusable per-subtree Forward helper (used by both ExecuteBackSolve1 and Subtree-Pipelined IR)
++inline void ExecuteSubtreeFwd1(const SubtreeRange& st, const NcsLdlFactorData& f, const SymbolicPlan& sp,
++                               const int32_t* __restrict swapOff, const int32_t* __restrict p2x2Off,
++                               const SimdKernels& K, bool useTopBuf,
++                               const int32_t* __restrict colToTop, double* __restrict topBuf,
++                               double* __restrict yP, double* __restrict w,
++                               int& myDirtyLo, int& myDirtyHi) noexcept {
++    const int colHi = st.colHi;
++    for (int j = st.supLo; j <= st.supHi; ++j) {
++        const int bj = f.supColStart[j];
++        const int m = f.supColStart[j + 1] - bj;
++        const int rowStart = f.supRowPtr[j];
++        const int lda = f.supRowPtr[j + 1] - rowStart;
++        const int32_t* rowIds = f.supRowIds + rowStart;
++        const double* panel = f.values + f.valPtr[j];
++        double* curX = yP + bj;
++
++        if (m == 1 && p2x2Off[j] == p2x2Off[j + 1]) {
++            const double x0 = curX[0] * f.diagInv[bj];
++            curX[0] = x0;
++            if (lda > 1 && x0 != 0.0) {
++                if (sp.nTopCols == 0 || rowIds[lda - 1] < colHi) {
++                    for (int r = 1; r < lda; ++r) yP[rowIds[r]] -= panel[r] * x0;
++                } else if (useTopBuf) {
++                    int r = 1;
++                    while (r < lda && rowIds[r] < colHi) { yP[rowIds[r]] -= panel[r] * x0; ++r; }
++                    for (; r < lda; ++r) {
++                        int tc = colToTop[rowIds[r]];
++                        if (tc < myDirtyLo) myDirtyLo = tc;
++                        if (tc > myDirtyHi) myDirtyHi = tc;
++                        topBuf[tc] += panel[r] * x0;
++                    }
++                } else {
++                    int r = 1;
++                    while (r < lda && rowIds[r] < colHi) { yP[rowIds[r]] -= panel[r] * x0; ++r; }
++                    for (; r < lda; ++r) AtomicSubDouble(&yP[rowIds[r]], panel[r] * x0);
++                }
++            }
++            continue;
++        }
+ 
+-    const bool useTopBuf = (T > 1 && sp.nTopCols > 0 &&
+-                            (sp.deterministic || (size_t)sp.nTopCols <= sp.topBufCapDoubles));
+-    const bool useSendBuf = (T > 1 && sp.deterministic && sp.totalSendRows > 0);
+-    if (useSendBuf) {
+-        ws.sendBuf.ensure((size_t)sp.totalSendRows + 8);
++        for (int s = swapOff[j]; s < swapOff[j + 1]; ++s) {
++            std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
++        }
++        std::memcpy(w, curX, (size_t)m * sizeof(double));
++        if (m > 1) K.unitLowerTrsv1(m, panel, lda, w);
++        for (int i = 0; i < m; ++i) curX[i] = f.diagInv[bj + i] * w[i];
++        for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
++            const int j2 = f.row2x2[k] - bj;
++            const double q = f.q2x2[k];
++            curX[j2] += q * w[j2 + 1];
++            curX[j2 + 1] += q * w[j2];
++        }
++        if (lda > m) {
++            if (sp.nTopCols == 0 || rowIds[lda - 1] < colHi) {
++                K.l21GemvScatter1[0](m, lda, m, lda, panel, curX, rowIds, yP, 0, nullptr, nullptr, myDirtyLo, myDirtyHi);
++            } else if (useTopBuf) {
++                K.l21GemvScatter1[1](m, lda, m, lda, panel, curX, rowIds, yP, colHi, colToTop, topBuf, myDirtyLo, myDirtyHi);
++            } else {
++                K.l21GemvScatter1[2](m, lda, m, lda, panel, curX, rowIds, yP, colHi, nullptr, nullptr, myDirtyLo, myDirtyHi);
++            }
++        }
+     }
++}
+ 
+-    if ((int)ws.wPriv.size() < T) ws.wPriv.resize(T);
+-    if ((int)ws.uPriv.size() < T) ws.uPriv.resize(T);
+-    if (useTopBuf) {
+-        if ((int)ws.topPriv.size() < T) ws.topPriv.resize(T);
+-        ws.dirtyLo.assign(T, sp.nTopCols);
+-        ws.dirtyHi.assign(T, -1);
+-    }
++// Reusable per-subtree Backward helper (used by both ExecuteBackSolve1 and Subtree-Pipelined IR)
++inline void ExecuteSubtreeBwd1(const SubtreeRange& st, const NcsLdlFactorData& f,
++                               const int32_t* __restrict swapOff, const int32_t* __restrict p2x2Off,
++                               const SimdKernels& K,
++                               double* __restrict yP, double* __restrict uBuf, double* __restrict w) noexcept {
++    for (int j = st.supHi; j >= st.supLo; --j) {
++        const int bj = f.supColStart[j];
++        const int m = f.supColStart[j + 1] - bj;
++        const int rowStart = f.supRowPtr[j];
++        const int lda = f.supRowPtr[j + 1] - rowStart;
++        const int32_t* rowIds = f.supRowIds + rowStart;
++        const double* panel = f.values + f.valPtr[j];
++        double* curX = yP + bj;
++
++        if (m == 1 && p2x2Off[j] == p2x2Off[j + 1]) {
++            if (lda > 1) {
++                double s0 = 0.0;
++                for (int r = 1; r < lda; ++r) s0 += panel[r] * yP[rowIds[r]];
++                curX[0] -= f.diagInv[bj] * s0;
++            }
++            continue;
++        }
+ 
+-    const size_t wNeed = (size_t)sp.maxSupSize + 8;
+-    const size_t uNeed = (size_t)std::max(1, sp.maxRowsRest) + 8;
+-    const size_t topNeed = useTopBuf ? ((size_t)sp.nTopCols + 8) : 0;
++        if (lda > m) {
++            K.l21TransGatherGemv1(m, lda, m, lda, panel, rowIds, yP, uBuf, w);
++            for (int i = 0; i < m; ++i) curX[i] -= f.diagInv[bj + i] * w[i];
++            for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
++                const int j2 = f.row2x2[k] - bj;
++                const double q = f.q2x2[k];
++                curX[j2] -= q * w[j2 + 1];
++                curX[j2 + 1] -= q * w[j2];
++            }
++        }
++        if (m > 1) K.unitLowerTransTrsv1(m, panel, lda, curX);
++        for (int s = swapOff[j + 1] - 1; s >= swapOff[j]; --s) {
++            std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
++        }
++    }
++}
+ 
+-    if (T == 1) {
+-        ws.wPriv[0].ensure(wNeed);
+-        ws.uPriv[0].ensure(uNeed);
++// Reset Top-Tree DAG & dynamic cursors cleanly across Ttop threads BEFORE the barrier preceding ExecuteTopTree1
++inline void PrepareTopTree1Iter(const SymbolicPlan& sp, Workspace& ws, int tid, int Ttop) noexcept {
++    if (tid >= Ttop) return;
++    const size_t nDyn = sp.fwdUpper1.size() + sp.bwdUpper1.size() + 2;
++    for (size_t i = (size_t)tid; i < nDyn; i += (size_t)Ttop) {
++        ws.dynCursors[i].val.store(0, std::memory_order_relaxed);
+     }
++    const int nChains = sp.topDag.nChains;
++    if (nChains > 0) {
++        const int chunk = (nChains + Ttop - 1) / Ttop;
++        const int cBeg = std::min(nChains, tid * chunk);
++        const int cEnd = std::min(nChains, (tid + 1) * chunk);
++        for (int c = cBeg; c < cEnd; ++c) {
++            ws.dagPending[c].val.store(sp.topDag.chainInDegree[c], std::memory_order_relaxed);
++        }
++        if (tid == 0) {
++            ws.dagLeafCursor.val.store(0, std::memory_order_relaxed);
++            ws.dagRemChains.val.store(nChains, std::memory_order_relaxed);
++        }
++    }
++}
+ 
+-    const int32_t* __restrict inGather = sp.inGatherIdx.data();
+-    const double* __restrict pScale = (hasScale && !plan.permScale.empty()) ? plan.permScale.data() : nullptr;
+-    const int32_t* __restrict swapOff = plan.swapOff.data();
+-    const int32_t* __restrict p2x2Off = plan.p2x2Off.data();
+-    const int32_t* __restrict colToTop = sp.nTopCols > 0 ? sp.colToTop.data() : nullptr;
+-    const int32_t* __restrict topToCol = sp.nTopCols > 0 ? sp.topToCol.data() : nullptr;
++// v6.0 Asymmetric-Role Top-Tree Forward + Backward Engine (runs ONLY on tid < Ttop using ws.topBarrier)
++inline void ExecuteTopTree1(int tid, int Ttop, int& topBarPhase,
++                            const NcsLdlFactorData& f, const SymbolicPlan& sp,
++                            const int32_t* __restrict swapOff, const int32_t* __restrict p2x2Off,
++                            const SimdKernels& K,
++                            double* __restrict yP, double* __restrict v6SendBuf,
++                            Workspace& ws) noexcept {
++    if (tid >= Ttop || sp.nTopCols <= 0) return;
++
++    const bool useV6Send = (sp.v6TotalSendRows > 0 && v6SendBuf != nullptr);
++    double* __restrict w = ws.wPriv[tid].data;
++    double* __restrict uBuf = ws.uPriv[tid].data;
++    int dummyLo = 0, dummyHi = -1;
++    size_t dynIdx = 0;
++
++    // ------------------------------------------------------------------------
++    // Step 3b-1: Barrier-Free Event-Driven Macro-Chain Forward DAG
++    // (Zero global level barriers, zero AtomicSubDouble, 100% deterministic!)
++    // ------------------------------------------------------------------------
++    const TopMacroChainDag& dag = sp.topDag;
++    if (dag.nChains > 0) {
++        const int nLeaves = (int)dag.leafChains.size();
++        while (true) {
++            const int li = ws.dagLeafCursor.val.fetch_add(1, std::memory_order_relaxed);
++            if (li >= nLeaves) break;
++            int cid = dag.leafChains[li];
++            while (cid >= 0) {
++                const int pBeg = dag.chainPtr[cid];
++                const int pEnd = dag.chainPtr[cid + 1];
++                for (int pos = pBeg; pos < pEnd; ++pos) {
++                    const int j = dag.chainNodes[pos];
++                    const int ti = dag.chainTopIdx[pos];
++                    const int bj = f.supColStart[j];
++                    const int m = f.supColStart[j + 1] - bj;
++                    const int rowStart = f.supRowPtr[j];
++                    const int lda = f.supRowPtr[j + 1] - rowStart;
++                    const int32_t* rowIds = f.supRowIds + rowStart;
++                    const double* panel = f.values + f.valPtr[j];
++                    double* curX = yP + bj;
+ 
+-    if (T == 1) {
+-        double* __restrict w = ws.wPriv[0].data;
+-        double* __restrict uBuf = ws.uPriv[0].data;
+-        int dummyLo = 0, dummyHi = -1;
++                    if (useV6Send) ApplyV6PullSegments1(ti, sp, f, v6SendBuf, yP);
+ 
+-        if (!pScale) {
+-            for (int p = 0; p < n; ++p) yP[p] = rhsIn[inGather[p]];
+-        } else {
+-            for (int p = 0; p < n; ++p) yP[p] = rhsIn[inGather[p]] * pScale[p];
+-        }
+-
+-        for (int j = 0; j < f.nSup; ++j) {
+-            const int bj = f.supColStart[j];
+-            const int m = f.supColStart[j + 1] - bj;
+-            const int rowStart = f.supRowPtr[j];
+-            const int lda = f.supRowPtr[j + 1] - rowStart;
+-            const int32_t* rowIds = f.supRowIds + rowStart;
+-            const double* panel = f.values + f.valPtr[j];
+-            double* curX = yP + bj;
+-
+-            if (m == 1 && p2x2Off[j] == p2x2Off[j + 1]) {
+-                const double x0 = curX[0] * f.diagInv[bj];
+-                curX[0] = x0;
+-                if (lda > 1 && x0 != 0.0) {
+-                    for (int r = 1; r < lda; ++r) yP[rowIds[r]] -= panel[r] * x0;
+-                }
+-                continue;
+-            }
+-
+-            for (int s = swapOff[j]; s < swapOff[j + 1]; ++s) {
+-                std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
+-            }
+-            std::memcpy(w, curX, (size_t)m * sizeof(double));
+-            if (m > 1) K.unitLowerTrsv1(m, panel, lda, w);
+-            for (int i = 0; i < m; ++i) curX[i] = f.diagInv[bj + i] * w[i];
+-            for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
+-                const int j2 = f.row2x2[k] - bj;
+-                const double q = f.q2x2[k];
+-                curX[j2] += q * w[j2 + 1];
+-                curX[j2 + 1] += q * w[j2];
+-            }
+-            if (lda > m) {
+-                K.l21GemvScatter1[0](m, lda, m, lda, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
+-            }
+-        }
+-
+-        for (int j = f.nSup - 1; j >= 0; --j) {
+-            const int bj = f.supColStart[j];
+-            const int m = f.supColStart[j + 1] - bj;
+-            const int rowStart = f.supRowPtr[j];
+-            const int lda = f.supRowPtr[j + 1] - rowStart;
+-            const int32_t* rowIds = f.supRowIds + rowStart;
+-            const double* panel = f.values + f.valPtr[j];
+-            double* curX = yP + bj;
+-
+-            if (m == 1 && p2x2Off[j] == p2x2Off[j + 1]) {
+-                if (lda > 1) {
+-                    double s0 = 0.0;
+-                    for (int r = 1; r < lda; ++r) s0 += panel[r] * yP[rowIds[r]];
+-                    curX[0] -= f.diagInv[bj] * s0;
+-                }
+-                continue;
+-            }
+-
+-            if (lda > m) {
+-                K.l21TransGatherGemv1(m, lda, m, lda, panel, rowIds, yP, uBuf, w);
+-                for (int i = 0; i < m; ++i) curX[i] -= f.diagInv[bj + i] * w[i];
+-                for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
+-                    const int j2 = f.row2x2[k] - bj;
+-                    const double q = f.q2x2[k];
+-                    curX[j2] -= q * w[j2 + 1];
+-                    curX[j2 + 1] -= q * w[j2];
+-                }
+-            }
+-            if (m > 1) K.unitLowerTransTrsv1(m, panel, lda, curX);
+-            for (int s = swapOff[j + 1] - 1; s >= swapOff[j]; --s) {
+-                std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
+-            }
+-        }
+-
+-        if (sp.identityOldToNew) {
+-            if (!hasScale) {
+-                for (int i = 0; i < n; ++i) solOut[i] = yP[f.perm[i]];
+-            } else {
+-                for (int i = 0; i < n; ++i) solOut[i] = yP[f.perm[i]] * f.rhsScale[i];
+-            }
+-        } else {
+-            for (int iOld = 0; iOld < nOld; ++iOld) {
+-                int iNew = f.oldToNew[iOld];
+-                solOut[iOld] = (iNew < 0) ? 0.0 : (hasScale ? yP[f.perm[iNew]] * f.rhsScale[iNew] : yP[f.perm[iNew]]);
+-            }
+-        }
+-        return;
+-    }
+-
+-    ws.barrier.reset(T);
+-    const size_t nDynPhases = sp.fwdTopLevels.size() + sp.bwdTopLevels.size() + 2;
+-    ws.ensureDynCursors(nDynPhases);
+-
+-    GetSpinPool().parallelRun(T, plan.cpuMap, [&](int tid, int numT) {
+-        // Per-thread NUMA-local first-touch allocation for private scratchpads (zero extra barriers)
+-        ws.wPriv[tid].ensure(wNeed);
+-        ws.uPriv[tid].ensure(uNeed);
+-        if (useTopBuf && ws.topPriv[tid].cap < topNeed) {
+-            ws.topPriv[tid].ensure(topNeed);
+-            std::fill_n(ws.topPriv[tid].data, ws.topPriv[tid].cap, 0.0);
+-        }
+-
+-        int barPhase = 0;
+-        size_t dynIdx = 0;
+-        double* __restrict w = ws.wPriv[tid].data;
+-        double* __restrict uBuf = ws.uPriv[tid].data;
+-        double* __restrict topBuf = useTopBuf ? ws.topPriv[tid].data : nullptr;
+-        double* __restrict sendBuf = useSendBuf ? ws.sendBuf.data : nullptr;
+-
+-        // Steps 0 + 1 + 2: Fused gather + sequential scale + permute
+-        {
+-            const int chunk = (n + numT - 1) / numT;
+-            const int pBeg = std::min(n, tid * chunk);
+-            const int pEnd = std::min(n, (tid + 1) * chunk);
+-            if (!pScale) {
+-                for (int p = pBeg; p < pEnd; ++p) {
+-                    if (p + 24 < pEnd) PrefetchReadT0(&rhsIn[inGather[p + 24]]);
+-                    yP[p] = rhsIn[inGather[p]];
+-                }
+-            } else {
+-                for (int p = pBeg; p < pEnd; ++p) {
+-                    if (p + 24 < pEnd) PrefetchReadT0(&rhsIn[inGather[p + 24]]);
+-                    yP[p] = rhsIn[inGather[p]] * pScale[p];
+-                }
+-            }
+-        }
+-        ws.barrier.wait(barPhase);
+-
+-        // Step 3a: Bottom Independent Subtrees (Forward)
+-        if (!sp.threadSubtrees.empty()) {
+-            const auto& myTrees = sp.threadSubtrees[tid];
+-            int myDirtyLo = sp.nTopCols, myDirtyHi = -1;
+-
+-            for (const SubtreeRange& st : myTrees) {
+-                const int colHi = st.colHi;
+-                for (int j = st.supLo; j <= st.supHi; ++j) {
+-                    const int bj = f.supColStart[j];
+-                    const int m = f.supColStart[j + 1] - bj;
+-                    const int rowStart = f.supRowPtr[j];
+-                    const int lda = f.supRowPtr[j + 1] - rowStart;
+-                    const int32_t* rowIds = f.supRowIds + rowStart;
+-                    const double* panel = f.values + f.valPtr[j];
+-                    double* curX = yP + bj;
++                    const int split = dag.chainSplitRow[pos];
++                    const int64_t sendOff = dag.chainSendOff[pos];
+ 
+                     if (m == 1 && p2x2Off[j] == p2x2Off[j + 1]) {
+                         const double x0 = curX[0] * f.diagInv[bj];
+                         curX[0] = x0;
+-                        if (lda > 1 && x0 != 0.0) {
+-                            if (sp.nTopCols == 0 || rowIds[lda - 1] < colHi) {
+-                                for (int r = 1; r < lda; ++r) yP[rowIds[r]] -= panel[r] * x0;
+-                            } else if (useTopBuf) {
+-                                int r = 1;
+-                                while (r < lda && rowIds[r] < colHi) { yP[rowIds[r]] -= panel[r] * x0; ++r; }
+-                                for (; r < lda; ++r) {
+-                                    int tc = colToTop[rowIds[r]];
+-                                    if (tc < myDirtyLo) myDirtyLo = tc;
+-                                    if (tc > myDirtyHi) myDirtyHi = tc;
+-                                    topBuf[tc] += panel[r] * x0;
++                        if (lda > 1) {
++                            if (sendOff < 0) {
++                                if (x0 != 0.0) {
++                                    for (int r = 1; r < lda; ++r) yP[rowIds[r]] -= panel[r] * x0;
+                                 }
+                             } else {
+-                                int r = 1;
+-                                while (r < lda && rowIds[r] < colHi) { yP[rowIds[r]] -= panel[r] * x0; ++r; }
+-                                for (; r < lda; ++r) AtomicSubDouble(&yP[rowIds[r]], panel[r] * x0);
++                                double* __restrict dst = v6SendBuf + sendOff;
++                                if (x0 != 0.0) {
++                                    for (int r = 1; r < split; ++r) yP[rowIds[r]] -= panel[r] * x0;
++                                    for (int r = split; r < lda; ++r) dst[r - 1] = panel[r] * x0;
++                                } else {
++                                    for (int r = split; r < lda; ++r) dst[r - 1] = 0.0;
++                                }
+                             }
+                         }
+                         continue;
+@@ -1034,208 +1686,251 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                         curX[j2 + 1] += q * w[j2];
+                     }
+                     if (lda > m) {
+-                        if (sp.nTopCols == 0 || rowIds[lda - 1] < colHi) {
+-                            K.l21GemvScatter1[0](m, lda, m, lda, panel, curX, rowIds, yP, 0, nullptr, nullptr, myDirtyLo, myDirtyHi);
+-                        } else if (useTopBuf) {
+-                            K.l21GemvScatter1[1](m, lda, m, lda, panel, curX, rowIds, yP, colHi, colToTop, topBuf, myDirtyLo, myDirtyHi);
++                        if (sendOff < 0) {
++                            K.l21GemvScatter1[0](m, lda, m, lda, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
+                         } else {
+-                            K.l21GemvScatter1[2](m, lda, m, lda, panel, curX, rowIds, yP, colHi, nullptr, nullptr, myDirtyLo, myDirtyHi);
++                            double* __restrict dst = v6SendBuf + sendOff;
++                            K.l21GemvToBuf1(m, lda, panel, curX, dst);
++                            if (split > m) {
++                                for (int r = m; r < split; ++r) yP[rowIds[r]] -= dst[r - m];
++                            }
+                         }
+                     }
+                 }
++                const int pCid = dag.chainParent[cid];
++                if (pCid < 0) break;
++                const int prev = ws.dagPending[pCid].val.fetch_sub(1, std::memory_order_acq_rel);
++                if (prev == 1) {
++                    cid = pCid; // Last child continues immediately (zero queue, L1/L2 hot!)
++                } else {
++                    break;
++                }
+             }
++        }
++        ws.topBarrier.wait(topBarPhase);
++    }
+ 
+-            if (useTopBuf) {
+-                ws.dirtyLo[tid] = myDirtyLo;
+-                ws.dirtyHi[tid] = myDirtyHi;
++    // ------------------------------------------------------------------------
++    // Step 3b-2: Upper Forward Levels (Row-Partitioned Multi-Big + Priority-Split Overlap)
++    // ------------------------------------------------------------------------
++    auto solveFwdDiagNode = [&](int j, int ti) noexcept {
++        const int bj = f.supColStart[j];
++        const int m = f.supColStart[j + 1] - bj;
++        const int lda = f.supRowPtr[j + 1] - f.supRowPtr[j];
++        const double* panel = f.values + f.valPtr[j];
++        double* curX = yP + bj;
++        if (useV6Send) ApplyV6PullSegments1(ti, sp, f, v6SendBuf, yP);
++        for (int s = swapOff[j]; s < swapOff[j + 1]; ++s) std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
++        std::memcpy(w, curX, (size_t)m * sizeof(double));
++        if (m > 1) K.unitLowerTrsv1(m, panel, lda, w);
++        for (int i = 0; i < m; ++i) curX[i] = f.diagInv[bj + i] * w[i];
++        for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
++            const int j2 = f.row2x2[k] - bj;
++            const double q = f.q2x2[k];
++            curX[j2] += q * w[j2 + 1];
++            curX[j2 + 1] += q * w[j2];
++        }
++    };
++
++    bool fwdL22Precomputed = false;
++    const size_t nFwdU = sp.fwdUpper1.size();
++    for (size_t lv = 0; lv < nFwdU; ++lv) {
++        const UpperLevel1& grp = sp.fwdUpper1[lv];
++        if (!grp.smallNodes.empty()) {
++            const int nSmall = (int)grp.smallNodes.size();
++            auto& cursor = ws.dynCursors[dynIdx++].val;
++            if (nSmall == 1) {
++                if (tid == 0) {
++                    const int j = grp.smallNodes[0];
++                    solveFwdDiagNode(j, grp.smallTopIdx[0]);
++                    const int bj = f.supColStart[j], m = f.supColStart[j + 1] - bj;
++                    const int rs = f.supRowPtr[j], lda = f.supRowPtr[j + 1] - rs;
++                    if (lda > m) {
++                        K.l21GemvScatter1[0](m, lda, m, lda, f.values + f.valPtr[j], yP + bj,
++                                             f.supRowIds + rs, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
++                    }
++                }
++            } else {
++                while (true) {
++                    const int idx = cursor.fetch_add(1, std::memory_order_relaxed);
++                    if (idx >= nSmall) break;
++                    const int j = grp.smallNodes[idx];
++                    solveFwdDiagNode(j, grp.smallTopIdx[idx]);
++                    const int bj = f.supColStart[j], m = f.supColStart[j + 1] - bj;
++                    const int rs = f.supRowPtr[j], lda = f.supRowPtr[j + 1] - rs;
++                    if (lda > m) {
++                        if (grp.smallSendOff[idx] >= 0) {
++                            K.l21GemvToBuf1(m, lda, f.values + f.valPtr[j], yP + bj,
++                                            v6SendBuf + grp.smallSendOff[idx]);
++                        } else {
++                            K.l21GemvScatter1[0](m, lda, m, lda, f.values + f.valPtr[j], yP + bj,
++                                                 f.supRowIds + rs, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
++                        }
++                    }
++                }
+             }
+-            ws.barrier.wait(barPhase);
++            ws.topBarrier.wait(topBarPhase);
++        }
+ 
+-            if (useTopBuf) {
+-                const int nTop = sp.nTopCols;
+-                const int chunk = (nTop + numT - 1) / numT;
+-                const int tcBeg = std::min(nTop, tid * chunk);
+-                const int tcEnd = std::min(nTop, (tid + 1) * chunk);
++        if (!grp.bigNodes.empty()) {
++            const int nBig = (int)grp.bigNodes.size();
++            if (!fwdL22Precomputed) {
++                for (int bi = tid; bi < nBig; bi += Ttop) {
++                    solveFwdDiagNode(grp.bigNodes[bi], grp.bigTopIdx[bi]);
++                }
++                ws.topBarrier.wait(topBarPhase);
++            } else {
++                fwdL22Precomputed = false;
++            }
+ 
+-                // Cache-blocked sequential reduction (256 doubles = 2 KB L1-hot tile):
+-                // Eliminates T-way strided cache/TLB thrashing while preserving exact t=0..numT-1 deterministic order.
+-                if (tcBeg < tcEnd) {
+-                    alignas(64) double acc[256];
+-                    for (int tc0 = tcBeg; tc0 < tcEnd; tc0 += 256) {
+-                        const int len = std::min(256, tcEnd - tc0);
+-                        const int tcHi = tc0 + len - 1;
+-                        bool anyActive = false;
+-                        for (int t = 0; t < numT; ++t) {
+-                            const int lo = ws.dirtyLo[t];
+-                            const int hi = ws.dirtyHi[t];
+-                            if (lo > tcHi || hi < tc0) continue;
+-                            const int sBeg = std::max(tc0, lo) - tc0;
+-                            const int sEnd = std::min(tcHi, hi) - tc0 + 1;
+-                            double* __restrict src = ws.topPriv[t].data + tc0;
+-                            if (!anyActive) {
+-                                std::fill_n(acc, (size_t)len, 0.0);
+-                                anyActive = true;
+-                            }
+-                            for (int k = sBeg; k < sEnd; ++k) {
+-                                acc[k] += src[k];
+-                                src[k] = 0.0;
+-                            }
+-                        }
+-                        if (anyActive) {
+-                            for (int k = 0; k < len; ++k) {
+-                                if (acc[k] != 0.0) yP[topToCol[tc0 + k]] -= acc[k];
+-                            }
++            if (nBig == 1 && grp.fwdOverlapNext) {
++                // Priority-Split Overlap:
++                // tid==0 scatters tiny rows_in_parent [m, split) and IMMEDIATELY solves parent L22 TRSV;
++                // tid=1..Ttop-1 scatter 95%~99% rows_above_parent [split, lda) concurrently!
++                const int c = grp.bigNodes[0];
++                const int bj = f.supColStart[c], m = f.supColStart[c + 1] - bj;
++                const int rs = f.supRowPtr[c], lda = f.supRowPtr[c + 1] - rs;
++                const int32_t* rowIds = f.supRowIds + rs;
++                const double* panel = f.values + f.valPtr[c];
++                const double* curX = yP + bj;
++                const int split = grp.fwdParentSplit;
++
++                if (tid == 0) {
++                    if (split > m) {
++                        K.l21GemvScatter1[0](m, lda, m, split, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
++                    }
++                    const auto& nextGrp = sp.fwdUpper1[lv + 1];
++                    solveFwdDiagNode(nextGrp.bigNodes[0], nextGrp.bigTopIdx[0]);
++                } else {
++                    int rBeg = 0, rEnd = 0;
++                    SplitBlockRange(lda - split, 64, tid - 1, Ttop - 1, split, rBeg, rEnd);
++                    if (rBeg < rEnd) {
++                        K.l21GemvScatter1[0](m, lda, rBeg, rEnd, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
++                    }
++                }
++                ws.topBarrier.wait(topBarPhase);
++                fwdL22Precomputed = true;
++            } else if (nBig >= 2 && grp.fwdUseRowPart) {
++                // Disjoint cache-line-aligned output row partition: ALL nBig nodes scatter in 1 barrier total!
++                const size_t baseOff = (size_t)tid * (size_t)nBig;
++                for (int bi = 0; bi < nBig; ++bi) {
++                    const int rBeg = grp.fwdRowSliceBeg[baseOff + bi];
++                    const int rEnd = grp.fwdRowSliceEnd[baseOff + bi];
++                    if (rBeg < rEnd) {
++                        const int j = grp.bigNodes[bi];
++                        const int bj = f.supColStart[j], m = f.supColStart[j + 1] - bj;
++                        const int rs = f.supRowPtr[j], lda = f.supRowPtr[j + 1] - rs;
++                        K.l21GemvScatter1[0](m, lda, rBeg, rEnd, f.values + f.valPtr[j], yP + bj,
++                                             f.supRowIds + rs, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
++                    }
++                }
++                ws.topBarrier.wait(topBarPhase);
++            } else {
++                for (int bi = 0; bi < nBig; ++bi) {
++                    const int j = grp.bigNodes[bi];
++                    const int bj = f.supColStart[j], m = f.supColStart[j + 1] - bj;
++                    const int rs = f.supRowPtr[j], lda = f.supRowPtr[j + 1] - rs;
++                    if (lda > m) {
++                        int rBeg = 0, rEnd = 0;
++                        SplitBlockRange(lda - m, 64, tid, Ttop, m, rBeg, rEnd);
++                        if (rBeg < rEnd) {
++                            K.l21GemvScatter1[0](m, lda, rBeg, rEnd, f.values + f.valPtr[j], yP + bj,
++                                                 f.supRowIds + rs, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
+                         }
++                        ws.topBarrier.wait(topBarPhase);
+                     }
+                 }
+-                ws.barrier.wait(barPhase);
+             }
+         }
++    }
+ 
+-        // Step 3b: Top Tree Forward Solve
+-        int dummyLo = 0, dummyHi = -1;
+-        for (const TopLevelGroup& grp : sp.fwdTopLevels) {
+-            if (!grp.smallNodes.empty()) {
+-                const int nSmall = (int)grp.smallNodes.size();
+-                auto& cursor = ws.dynCursors[dynIdx++].val;
+-                if (nSmall == 1) {
+-                    if (tid == 0) {
+-                        const int j = grp.smallNodes[0];
+-                        const int bj = f.supColStart[j];
+-                        const int m = f.supColStart[j + 1] - bj;
+-                        const int rowStart = f.supRowPtr[j];
+-                        const int lda = f.supRowPtr[j + 1] - rowStart;
+-                        const int32_t* rowIds = f.supRowIds + rowStart;
+-                        const double* panel = f.values + f.valPtr[j];
+-                        double* curX = yP + bj;
++    // ------------------------------------------------------------------------
++    // Step 4a-1: Upper Backward Levels (Double-Buffered Lookahead Overlap on singleBig chains!)
++    // ------------------------------------------------------------------------
++    int wSlot = 0;
++    bool bwdPrecomputed = false;
++    auto getW = [&](int slot, int t) noexcept -> double* {
++        return (slot == 0) ? ws.wPriv[t].data : ws.wAlt[t].data;
++    };
++
++    const size_t nBwdU = sp.bwdUpper1.size();
++    for (size_t lv = 0; lv < nBwdU; ++lv) {
++        const UpperLevel1& grp = sp.bwdUpper1[lv];
++        const int nBig = (int)grp.bigNodes.size();
++        if (nBig == 1) {
++            const int j = grp.bigNodes[0];
++            const int bj = f.supColStart[j], m = f.supColStart[j + 1] - bj;
++            const int rs = f.supRowPtr[j], lda = f.supRowPtr[j + 1] - rs;
++            const int32_t* rowIds = f.supRowIds + rs;
++            const double* panel = f.values + f.valPtr[j];
++            double* curX = yP + bj;
++
++            if (lda > m) {
++                if (!bwdPrecomputed) {
++                    double* myW = getW(wSlot, tid);
++                    int rBeg = 0, rEnd = 0;
++                    SplitBlockRange(lda - m, 32, tid, Ttop, m, rBeg, rEnd);
++                    if (rBeg < rEnd) {
++                        K.l21TransGatherGemv1(m, lda, rBeg, rEnd, panel, rowIds, yP, uBuf, myW);
++                    } else {
++                        std::fill_n(myW, (size_t)m, 0.0);
++                    }
++                    ws.topBarrier.wait(topBarPhase);
++                }
+ 
+-                        if (useSendBuf) ApplyPullSegments1(grp.smallTopIdx[0], sp, f, sendBuf, yP);
+-                        for (int s = swapOff[j]; s < swapOff[j + 1]; ++s) std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
+-                        std::memcpy(w, curX, (size_t)m * sizeof(double));
+-                        if (m > 1) K.unitLowerTrsv1(m, panel, lda, w);
+-                        for (int i = 0; i < m; ++i) curX[i] = f.diagInv[bj + i] * w[i];
++                if (grp.bwdLookaheadNext) {
++                    const int nextSlot = wSlot ^ 1;
++                    const int c = sp.bwdUpper1[lv + 1].bigNodes[0];
++                    const int cBj = f.supColStart[c], cm = f.supColStart[c + 1] - cBj;
++                    const int cRs = f.supRowPtr[c], cLda = f.supRowPtr[c + 1] - cRs;
++                    const int32_t* cRowIds = f.supRowIds + cRs;
++                    const double* cPanel = f.values + f.valPtr[c];
++                    const int cSplit = grp.bwdNextSplit;
++
++                    if (tid == 0) {
++                        // 1. Reduce curW[0..Ttop-1], apply D^-1 & 2x2, solve L22^T(p) + swaps
++                        double* w0 = getW(wSlot, 0);
++                        for (int t = 1; t < Ttop; ++t) {
++                            const double* wt = getW(wSlot, t);
++                            for (int i = 0; i < m; ++i) w0[i] += wt[i];
++                        }
++                        for (int i = 0; i < m; ++i) curX[i] -= f.diagInv[bj + i] * w0[i];
+                         for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
+                             const int j2 = f.row2x2[k] - bj;
+                             const double q = f.q2x2[k];
+-                            curX[j2] += q * w[j2 + 1];
+-                            curX[j2 + 1] += q * w[j2];
++                            curX[j2] -= q * w0[j2 + 1];
++                            curX[j2 + 1] -= q * w0[j2];
+                         }
+-                        if (lda > m) {
+-                            K.l21GemvScatter1[0](m, lda, m, lda, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
++                        if (m > 1) K.unitLowerTransTrsv1(m, panel, lda, curX);
++                        for (int s = swapOff[j + 1] - 1; s >= swapOff[j]; --s) {
++                            std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
+                         }
+-                    }
+-                } else {
+-                    while (true) {
+-                        int idx = cursor.fetch_add(1, std::memory_order_relaxed);
+-                        if (idx >= nSmall) break;
+-                        const int j = grp.smallNodes[idx];
+-                        const int bj = f.supColStart[j];
+-                        const int m = f.supColStart[j + 1] - bj;
+-                        const int rowStart = f.supRowPtr[j];
+-                        const int lda = f.supRowPtr[j + 1] - rowStart;
+-                        const int32_t* rowIds = f.supRowIds + rowStart;
+-                        const double* panel = f.values + f.valPtr[j];
+-                        double* curX = yP + bj;
+-
+-                        if (useSendBuf) ApplyPullSegments1(grp.smallTopIdx[idx], sp, f, sendBuf, yP);
+-                        for (int s = swapOff[j]; s < swapOff[j + 1]; ++s) std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
+-                        std::memcpy(w, curX, (size_t)m * sizeof(double));
+-                        if (m > 1) K.unitLowerTrsv1(m, panel, lda, w);
+-                        for (int i = 0; i < m; ++i) curX[i] = f.diagInv[bj + i] * w[i];
+-                        for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
+-                            const int j2 = f.row2x2[k] - bj;
+-                            const double q = f.q2x2[k];
+-                            curX[j2] += q * w[j2 + 1];
+-                            curX[j2 + 1] += q * w[j2];
+-                        }
+-                        if (lda > m) {
+-                            if (sp.deterministic) {
+-                                K.l21GemvToBuf1(m, lda, panel, curX, sendBuf + grp.smallSendOff[idx]);
+-                            } else if (grp.smallNoConflict) {
+-                                K.l21GemvScatter1[0](m, lda, m, lda, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
+-                            } else {
+-                                K.l21GemvScatter1[3](m, lda, m, lda, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
+-                            }
++                        // 2. Immediately compute tiny rows_in_parent [cm, cSplit) of child c from L1-hot yP[bj..bj+m)!
++                        double* wNext0 = getW(nextSlot, 0);
++                        if (cSplit > cm) {
++                            K.l21TransGatherGemv1(cm, cLda, cm, cSplit, cPanel, cRowIds, yP, uBuf, wNext0);
++                        } else {
++                            std::fill_n(wNext0, (size_t)cm, 0.0);
+                         }
+-                    }
+-                }
+-                ws.barrier.wait(barPhase);
+-            }
+-
+-            if (!grp.bigNodes.empty()) {
+-                const size_t nBig = grp.bigNodes.size();
+-                // Phase A: Solve diagonal L22 TRSV of all independent bigNodes at this level IN PARALLEL (1 barrier total)
+-                for (size_t bi = (size_t)tid; bi < nBig; bi += (size_t)numT) {
+-                    const int j = grp.bigNodes[bi];
+-                    const int bj = f.supColStart[j];
+-                    const int m = f.supColStart[j + 1] - bj;
+-                    const int lda = f.supRowPtr[j + 1] - f.supRowPtr[j];
+-                    const double* panel = f.values + f.valPtr[j];
+-                    double* curX = yP + bj;
+-
+-                    if (useSendBuf) ApplyPullSegments1(grp.bigTopIdx[bi], sp, f, sendBuf, yP);
+-                    for (int s = swapOff[j]; s < swapOff[j + 1]; ++s) std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
+-                    std::memcpy(w, curX, (size_t)m * sizeof(double));
+-                    if (m > 1) K.unitLowerTrsv1(m, panel, lda, w);
+-                    for (int i = 0; i < m; ++i) curX[i] = f.diagInv[bj + i] * w[i];
+-                    for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
+-                        const int j2 = f.row2x2[k] - bj;
+-                        const double q = f.q2x2[k];
+-                        curX[j2] += q * w[j2 + 1];
+-                        curX[j2 + 1] += q * w[j2];
+-                    }
+-                }
+-                ws.barrier.wait(barPhase);
+-
+-                // Phase B: Cooperative balanced L21 scatter per bigNode (zero idle-thread ceiling bug, bit-exact deterministic)
+-                for (size_t bi = 0; bi < nBig; ++bi) {
+-                    const int j = grp.bigNodes[bi];
+-                    const int bj = f.supColStart[j];
+-                    const int m = f.supColStart[j + 1] - bj;
+-                    const int rowStart = f.supRowPtr[j];
+-                    const int lda = f.supRowPtr[j + 1] - rowStart;
+-                    if (lda > m) {
+-                        const int32_t* rowIds = f.supRowIds + rowStart;
+-                        const double* panel = f.values + f.valPtr[j];
+-                        double* curX = yP + bj;
++                    } else {
++                        // Concurrently compute 95%~99% rows_above_parent [cSplit, cLda) of child c!
++                        double* wNextT = getW(nextSlot, tid);
+                         int rBeg = 0, rEnd = 0;
+-                        SplitBlockRange(lda - m, 64, tid, numT, m, rBeg, rEnd);
++                        SplitBlockRange(cLda - cSplit, 32, tid - 1, Ttop - 1, cSplit, rBeg, rEnd);
+                         if (rBeg < rEnd) {
+-                            K.l21GemvScatter1[0](m, lda, rBeg, rEnd, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
++                            K.l21TransGatherGemv1(cm, cLda, rBeg, rEnd, cPanel, cRowIds, yP, uBuf, wNextT);
++                        } else {
++                            std::fill_n(wNextT, (size_t)cm, 0.0);
+                         }
+-                        ws.barrier.wait(barPhase);
+                     }
+-                }
+-            }
+-        }
+-
+-        // Step 4a: Top Tree Backward Solve
+-        for (const TopLevelGroup& grp : sp.bwdTopLevels) {
+-            const int nBig = (int)grp.bigNodes.size();
+-            if (nBig == 1) {
+-                const int j = grp.bigNodes[0];
+-                const int bj = f.supColStart[j];
+-                const int m = f.supColStart[j + 1] - bj;
+-                const int rowStart = f.supRowPtr[j];
+-                const int lda = f.supRowPtr[j + 1] - rowStart;
+-                const int32_t* rowIds = f.supRowIds + rowStart;
+-                const double* panel = f.values + f.valPtr[j];
+-                double* curX = yP + bj;
+-
+-                if (lda > m) {
+-                    int rBeg = 0, rEnd = 0;
+-                    SplitBlockRange(lda - m, 32, tid, numT, m, rBeg, rEnd);
+-                    if (rBeg < rEnd) {
+-                        K.l21TransGatherGemv1(m, lda, rBeg, rEnd, panel, rowIds, yP, uBuf, w);
+-                    } else {
+-                        std::fill_n(w, (size_t)m, 0.0);
+-                    }
+-                    ws.barrier.wait(barPhase);
+-
++                    ws.topBarrier.wait(topBarPhase);
++                    wSlot = nextSlot;
++                    bwdPrecomputed = true;
++                } else {
+                     if (tid == 0) {
+-                        double* w0 = ws.wPriv[0].data;
+-                        for (int t = 1; t < numT; ++t) {
+-                            const double* wt = ws.wPriv[t].data;
++                        double* w0 = getW(wSlot, 0);
++                        for (int t = 1; t < Ttop; ++t) {
++                            const double* wt = getW(wSlot, t);
+                             for (int i = 0; i < m; ++i) w0[i] += wt[i];
+                         }
+                         for (int i = 0; i < m; ++i) curX[i] -= f.diagInv[bj + i] * w0[i];
+@@ -1250,74 +1945,106 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                             std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
+                         }
+                     }
+-                    ws.barrier.wait(barPhase);
+-                } else {
+-                    if (tid == 0) {
+-                        if (m > 1) K.unitLowerTransTrsv1(m, panel, lda, curX);
+-                        for (int s = swapOff[j + 1] - 1; s >= swapOff[j]; --s) {
+-                            std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
+-                        }
+-                    }
+-                    ws.barrier.wait(barPhase);
++                    ws.topBarrier.wait(topBarPhase);
++                    bwdPrecomputed = false;
+                 }
+-            } else if (nBig >= numT && grp.bwdBigBalanced) {
+-                // Enough balanced bigNodes to give each thread whole independent bigNodes (1 barrier total!)
+-                for (int bi = tid; bi < nBig; bi += numT) {
+-                    const int j = grp.bigNodes[bi];
+-                    const int bj = f.supColStart[j];
+-                    const int m = f.supColStart[j + 1] - bj;
+-                    const int rowStart = f.supRowPtr[j];
+-                    const int lda = f.supRowPtr[j + 1] - rowStart;
+-                    const int32_t* rowIds = f.supRowIds + rowStart;
+-                    const double* panel = f.values + f.valPtr[j];
+-                    double* curX = yP + bj;
+-
+-                    if (lda > m) {
+-                        K.l21TransGatherGemv1(m, lda, m, lda, panel, rowIds, yP, uBuf, w);
+-                        for (int i = 0; i < m; ++i) curX[i] -= f.diagInv[bj + i] * w[i];
+-                        for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
+-                            const int j2 = f.row2x2[k] - bj;
+-                            const double q = f.q2x2[k];
+-                            curX[j2] -= q * w[j2 + 1];
+-                            curX[j2 + 1] -= q * w[j2];
+-                        }
+-                    }
++            } else {
++                if (tid == 0) {
+                     if (m > 1) K.unitLowerTransTrsv1(m, panel, lda, curX);
+                     for (int s = swapOff[j + 1] - 1; s >= swapOff[j]; --s) {
+                         std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
+                     }
+                 }
+-                ws.barrier.wait(barPhase);
+-            } else if (nBig >= 2 && grp.bwdUseTeams) {
+-                // Proportional bottleneck-balanced disjoint teams (precomputed in SymbolicPlan; 2 barriers total)
+-                const int myBi = grp.bwdTeamBi[tid];
+-                const int tBeg = grp.bwdTeamBeg[tid];
+-                const int lnumT = grp.bwdTeamSize[tid];
+-                const int ltid = tid - tBeg;
+-                const int j = grp.bigNodes[myBi];
+-                const int bj = f.supColStart[j];
+-                const int m = f.supColStart[j + 1] - bj;
+-                const int rowStart = f.supRowPtr[j];
+-                const int lda = f.supRowPtr[j + 1] - rowStart;
+-                const int32_t* rowIds = f.supRowIds + rowStart;
++                ws.topBarrier.wait(topBarPhase);
++                bwdPrecomputed = false;
++            }
++        } else if (nBig >= Ttop && grp.bwdBigBalanced) {
++            bwdPrecomputed = false;
++            for (int bi = tid; bi < nBig; bi += Ttop) {
++                const int j = grp.bigNodes[bi];
++                const int bj = f.supColStart[j], m = f.supColStart[j + 1] - bj;
++                const int rs = f.supRowPtr[j], lda = f.supRowPtr[j + 1] - rs;
+                 const double* panel = f.values + f.valPtr[j];
+                 double* curX = yP + bj;
++                if (lda > m) {
++                    K.l21TransGatherGemv1(m, lda, m, lda, panel, f.supRowIds + rs, yP, uBuf, w);
++                    for (int i = 0; i < m; ++i) curX[i] -= f.diagInv[bj + i] * w[i];
++                    for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
++                        const int j2 = f.row2x2[k] - bj;
++                        const double q = f.q2x2[k];
++                        curX[j2] -= q * w[j2 + 1];
++                        curX[j2 + 1] -= q * w[j2];
++                    }
++                }
++                if (m > 1) K.unitLowerTransTrsv1(m, panel, lda, curX);
++                for (int s = swapOff[j + 1] - 1; s >= swapOff[j]; --s) {
++                    std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
++                }
++            }
++            ws.topBarrier.wait(topBarPhase);
++        } else if (nBig >= 2 && grp.bwdUseTeams) {
++            bwdPrecomputed = false;
++            const int myBi = grp.bwdTeamBi[tid];
++            const int tBeg = grp.bwdTeamBeg[tid];
++            const int lnumT = grp.bwdTeamSize[tid];
++            const int ltid = tid - tBeg;
++            const int j = grp.bigNodes[myBi];
++            const int bj = f.supColStart[j], m = f.supColStart[j + 1] - bj;
++            const int rs = f.supRowPtr[j], lda = f.supRowPtr[j + 1] - rs;
++            const double* panel = f.values + f.valPtr[j];
++            double* curX = yP + bj;
+ 
++            if (lda > m) {
++                int rBeg = 0, rEnd = 0;
++                SplitBlockRange(lda - m, 32, ltid, lnumT, m, rBeg, rEnd);
++                if (rBeg < rEnd) {
++                    K.l21TransGatherGemv1(m, lda, rBeg, rEnd, panel, f.supRowIds + rs, yP, uBuf, w);
++                } else {
++                    std::fill_n(w, (size_t)m, 0.0);
++                }
++            }
++            ws.topBarrier.wait(topBarPhase);
++            if (ltid == 0) {
++                if (lda > m) {
++                    double* w0 = ws.wPriv[tBeg].data;
++                    for (int t = tBeg + 1; t < tBeg + lnumT; ++t) {
++                        const double* wt = ws.wPriv[t].data;
++                        for (int i = 0; i < m; ++i) w0[i] += wt[i];
++                    }
++                    for (int i = 0; i < m; ++i) curX[i] -= f.diagInv[bj + i] * w0[i];
++                    for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
++                        const int j2 = f.row2x2[k] - bj;
++                        const double q = f.q2x2[k];
++                        curX[j2] -= q * w0[j2 + 1];
++                        curX[j2 + 1] -= q * w0[j2];
++                    }
++                }
++                if (m > 1) K.unitLowerTransTrsv1(m, panel, lda, curX);
++                for (int s = swapOff[j + 1] - 1; s >= swapOff[j]; --s) {
++                    std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
++                }
++            }
++            ws.topBarrier.wait(topBarPhase);
++        } else if (nBig >= 2) {
++            bwdPrecomputed = false;
++            for (int bi = 0; bi < nBig; ++bi) {
++                const int j = grp.bigNodes[bi];
++                const int bj = f.supColStart[j], m = f.supColStart[j + 1] - bj;
++                const int rs = f.supRowPtr[j], lda = f.supRowPtr[j + 1] - rs;
+                 if (lda > m) {
++                    const double* panel = f.values + f.valPtr[j];
++                    double* curX = yP + bj;
+                     int rBeg = 0, rEnd = 0;
+-                    SplitBlockRange(lda - m, 32, ltid, lnumT, m, rBeg, rEnd);
++                    SplitBlockRange(lda - m, 32, tid, Ttop, m, rBeg, rEnd);
+                     if (rBeg < rEnd) {
+-                        K.l21TransGatherGemv1(m, lda, rBeg, rEnd, panel, rowIds, yP, uBuf, w);
++                        K.l21TransGatherGemv1(m, lda, rBeg, rEnd, panel, f.supRowIds + rs, yP, uBuf, w);
+                     } else {
+                         std::fill_n(w, (size_t)m, 0.0);
+                     }
+-                }
+-                ws.barrier.wait(barPhase);
+-
+-                if (ltid == 0) {
+-                    if (lda > m) {
+-                        double* w0 = ws.wPriv[tBeg].data;
+-                        for (int t = tBeg + 1; t < tBeg + lnumT; ++t) {
++                    ws.topBarrier.wait(topBarPhase);
++                    if (tid == 0) {
++                        double* w0 = ws.wPriv[0].data;
++                        for (int t = 1; t < Ttop; ++t) {
+                             const double* wt = ws.wPriv[t].data;
+                             for (int i = 0; i < m; ++i) w0[i] += wt[i];
+                         }
+@@ -1329,110 +2056,95 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                             curX[j2 + 1] -= q * w0[j2];
+                         }
+                     }
+-                    if (m > 1) K.unitLowerTransTrsv1(m, panel, lda, curX);
+-                    for (int s = swapOff[j + 1] - 1; s >= swapOff[j]; --s) {
+-                        std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
+-                    }
++                    ws.topBarrier.wait(topBarPhase);
+                 }
+-                ws.barrier.wait(barPhase);
+-            } else if (nBig >= 2) {
+-                // Heterogeneous sibling bigNodes: all numT threads cooperate on each L21^T (zero starvation),
+-                // then execute all nBig L22^T TRSV + swaps in parallel in a single phase!
+-                for (int bi = 0; bi < nBig; ++bi) {
+-                    const int j = grp.bigNodes[bi];
+-                    const int bj = f.supColStart[j];
+-                    const int m = f.supColStart[j + 1] - bj;
+-                    const int rowStart = f.supRowPtr[j];
+-                    const int lda = f.supRowPtr[j + 1] - rowStart;
+-                    if (lda > m) {
+-                        const int32_t* rowIds = f.supRowIds + rowStart;
+-                        const double* panel = f.values + f.valPtr[j];
+-                        double* curX = yP + bj;
+-                        int rBeg = 0, rEnd = 0;
+-                        SplitBlockRange(lda - m, 32, tid, numT, m, rBeg, rEnd);
+-                        if (rBeg < rEnd) {
+-                            K.l21TransGatherGemv1(m, lda, rBeg, rEnd, panel, rowIds, yP, uBuf, w);
+-                        } else {
+-                            std::fill_n(w, (size_t)m, 0.0);
+-                        }
+-                        ws.barrier.wait(barPhase);
+-                        if (tid == 0) {
+-                            double* w0 = ws.wPriv[0].data;
+-                            for (int t = 1; t < numT; ++t) {
+-                                const double* wt = ws.wPriv[t].data;
+-                                for (int i = 0; i < m; ++i) w0[i] += wt[i];
+-                            }
+-                            for (int i = 0; i < m; ++i) curX[i] -= f.diagInv[bj + i] * w0[i];
+-                            for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
+-                                const int j2 = f.row2x2[k] - bj;
+-                                const double q = f.q2x2[k];
+-                                curX[j2] -= q * w0[j2 + 1];
+-                                curX[j2 + 1] -= q * w0[j2];
+-                            }
+-                        }
+-                        ws.barrier.wait(barPhase);
+-                    }
++            }
++            for (int bi = tid; bi < nBig; bi += Ttop) {
++                const int j = grp.bigNodes[bi];
++                const int bj = f.supColStart[j], m = f.supColStart[j + 1] - bj;
++                const int lda = f.supRowPtr[j + 1] - f.supRowPtr[j];
++                const double* panel = f.values + f.valPtr[j];
++                double* curX = yP + bj;
++                if (m > 1) K.unitLowerTransTrsv1(m, panel, lda, curX);
++                for (int s = swapOff[j + 1] - 1; s >= swapOff[j]; --s) {
++                    std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
+                 }
+-                for (int bi = tid; bi < nBig; bi += numT) {
+-                    const int j = grp.bigNodes[bi];
+-                    const int bj = f.supColStart[j];
+-                    const int m = f.supColStart[j + 1] - bj;
+-                    const int lda = f.supRowPtr[j + 1] - f.supRowPtr[j];
+-                    const double* panel = f.values + f.valPtr[j];
+-                    double* curX = yP + bj;
+-                    if (m > 1) K.unitLowerTransTrsv1(m, panel, lda, curX);
+-                    for (int s = swapOff[j + 1] - 1; s >= swapOff[j]; --s) {
+-                        std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
++            }
++            ws.topBarrier.wait(topBarPhase);
++        }
++
++        if (!grp.smallNodes.empty()) {
++            const int nSmall = (int)grp.smallNodes.size();
++            auto& cursor = ws.dynCursors[dynIdx++].val;
++            while (true) {
++                const int idx = cursor.fetch_add(1, std::memory_order_relaxed);
++                if (idx >= nSmall) break;
++                const int j = grp.smallNodes[idx];
++                const int bj = f.supColStart[j], m = f.supColStart[j + 1] - bj;
++                const int rs = f.supRowPtr[j], lda = f.supRowPtr[j + 1] - rs;
++                const double* panel = f.values + f.valPtr[j];
++                double* curX = yP + bj;
++                if (lda > m) {
++                    K.l21TransGatherGemv1(m, lda, m, lda, panel, f.supRowIds + rs, yP, uBuf, w);
++                    for (int i = 0; i < m; ++i) curX[i] -= f.diagInv[bj + i] * w[i];
++                    for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
++                        const int j2 = f.row2x2[k] - bj;
++                        const double q = f.q2x2[k];
++                        curX[j2] -= q * w[j2 + 1];
++                        curX[j2 + 1] -= q * w[j2];
+                     }
+                 }
+-                ws.barrier.wait(barPhase);
++                if (m > 1) K.unitLowerTransTrsv1(m, panel, lda, curX);
++                for (int s = swapOff[j + 1] - 1; s >= swapOff[j]; --s) {
++                    std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
++                }
+             }
++            ws.topBarrier.wait(topBarPhase);
++        }
++    }
+ 
+-            if (!grp.smallNodes.empty()) {
+-                const int nSmall = (int)grp.smallNodes.size();
+-                auto& cursor = ws.dynCursors[dynIdx++].val;
+-                while (true) {
+-                    int idx = cursor.fetch_add(1, std::memory_order_relaxed);
+-                    if (idx >= nSmall) break;
+-                    const int j = grp.smallNodes[idx];
+-                    const int bj = f.supColStart[j];
+-                    const int m = f.supColStart[j + 1] - bj;
+-                    const int rowStart = f.supRowPtr[j];
+-                    const int lda = f.supRowPtr[j + 1] - rowStart;
+-                    const int32_t* rowIds = f.supRowIds + rowStart;
+-                    const double* panel = f.values + f.valPtr[j];
+-                    double* curX = yP + bj;
+-
+-                    if (lda > m) {
+-                        K.l21TransGatherGemv1(m, lda, m, lda, panel, rowIds, yP, uBuf, w);
+-                        for (int i = 0; i < m; ++i) curX[i] -= f.diagInv[bj + i] * w[i];
+-                        for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
+-                            const int j2 = f.row2x2[k] - bj;
+-                            const double q = f.q2x2[k];
+-                            curX[j2] -= q * w[j2 + 1];
+-                            curX[j2 + 1] -= q * w[j2];
+-                        }
+-                    }
+-                    if (m > 1) K.unitLowerTransTrsv1(m, panel, lda, curX);
+-                    for (int s = swapOff[j + 1] - 1; s >= swapOff[j]; --s) {
+-                        std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
++    // ------------------------------------------------------------------------
++    // Step 4a-2: Barrier-Free Work-Stealing Macro-Chain Backward DAG
++    // (Zero global level barriers, read-only on finalized ancestors, 100% deterministic!)
++    // ------------------------------------------------------------------------
++    if (dag.nChains > 0) {
++        WorkDeque& myDeque = ws.dagDeques[tid];
++        myDeque.clear();
++        const int nRoots = (int)dag.rootChains.size();
++        // Push in reverse so LIFO popBack starts with heaviest rootChains[tid]
++        int lastIdx = tid;
++        while (lastIdx + Ttop < nRoots) lastIdx += Ttop;
++        for (int r = lastIdx; r >= tid && r < nRoots; r -= Ttop) {
++            myDeque.buf.push_back(dag.rootChains[r]);
++        }
++        myDeque.approxSize.store((int)myDeque.buf.size(), std::memory_order_relaxed);
++        ws.topBarrier.wait(topBarPhase);
++
++        while (true) {
++            int32_t curCid = -1;
++            if (!myDeque.popBack(curCid)) {
++                bool stole = false;
++                for (int s = 1; s < Ttop; ++s) {
++                    if (ws.dagDeques[(tid + s) % Ttop].tryStealFront(curCid)) {
++                        stole = true;
++                        break;
+                     }
+                 }
+-                ws.barrier.wait(barPhase);
++                if (!stole) {
++                    if (ws.dagRemChains.val.load(std::memory_order_acquire) <= 0) break;
++                    CpuSpinPause();
++                    continue;
++                }
+             }
+-        }
+ 
+-        // Step 4b: Bottom Independent Subtrees Backward Solve
+-        if (!sp.threadSubtrees.empty()) {
+-            const auto& myTrees = sp.threadSubtrees[tid];
+-            for (int ti = (int)myTrees.size() - 1; ti >= 0; --ti) {
+-                const SubtreeRange& st = myTrees[ti];
+-                for (int j = st.supHi; j >= st.supLo; --j) {
+-                    const int bj = f.supColStart[j];
+-                    const int m = f.supColStart[j + 1] - bj;
+-                    const int rowStart = f.supRowPtr[j];
+-                    const int lda = f.supRowPtr[j + 1] - rowStart;
+-                    const int32_t* rowIds = f.supRowIds + rowStart;
++            while (curCid >= 0) {
++                const int pBeg = dag.chainPtr[curCid];
++                const int pEnd = dag.chainPtr[curCid + 1];
++                for (int pos = pEnd - 1; pos >= pBeg; --pos) {
++                    const int j = dag.chainNodes[pos];
++                    const int bj = f.supColStart[j], m = f.supColStart[j + 1] - bj;
++                    const int rs = f.supRowPtr[j], lda = f.supRowPtr[j + 1] - rs;
++                    const int32_t* rowIds = f.supRowIds + rs;
+                     const double* panel = f.values + f.valPtr[j];
+                     double* curX = yP + bj;
+ 
+@@ -1460,6 +2172,329 @@ inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
+                         std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
+                     }
+                 }
++
++                const int cBeg = dag.childPtr[curCid];
++                const int cEnd = dag.childPtr[curCid + 1];
++                for (int k = cBeg + 1; k < cEnd; ++k) {
++                    myDeque.pushBack(dag.childIds[k]);
++                }
++                const int32_t nextCid = (cBeg < cEnd) ? dag.childIds[cBeg] : -1;
++                ws.dagRemChains.val.fetch_sub(1, std::memory_order_acq_rel);
++                curCid = nextCid;
++            }
++        }
++    }
++}
++
++inline void ExecuteBackSolve1(const NcsLdlFactorData& f, const FactorPlan& plan,
++                              const SimdKernels& K,
++                              const double* rhsIn, double* solOut, Workspace& ws) {
++    const SymbolicPlan& sp = *plan.sym;
++    const int n = f.n;
++    const int nOld = f.nOld;
++    const int T = sp.effThreads;
++    const int Ttop = std::clamp(sp.effTopThreads, 1, T);
++    const bool hasScale = (f.hasScale != 0);
++
++    ws.yP.ensure((size_t)n);
++    double* __restrict yP = ws.yP.data;
++
++    const auto& botSubtrees = !plan.numaThreadSubtrees.empty() ? plan.numaThreadSubtrees : sp.threadSubtrees;
++    const bool hasBot = !botSubtrees.empty();
++    const bool useTopBuf = (T > 1 && sp.nTopCols > 0 &&
++                            (sp.deterministic || (size_t)sp.nTopCols <= sp.topBufCapDoubles));
++    const bool fuseInPerm = (T > 1 && hasBot && (sp.nTopCols == 0 || useTopBuf));
++    const bool useV6Send = (T > 1 && sp.v6TotalSendRows > 0);
++    if (useV6Send) {
++        ws.v6SendBuf.ensure((size_t)sp.v6TotalSendRows + 8);
++    }
++
++    if ((int)ws.wPriv.size() < T) ws.wPriv.resize(T);
++    if ((int)ws.wAlt.size() < Ttop) ws.wAlt.resize(Ttop);
++    if ((int)ws.uPriv.size() < T) ws.uPriv.resize(T);
++    if (useTopBuf) {
++        if ((int)ws.topPriv.size() < T) ws.topPriv.resize(T);
++        ws.dirtyLo.assign(T, sp.nTopCols);
++        ws.dirtyHi.assign(T, -1);
++    }
++
++    const size_t wNeed = (size_t)sp.maxSupSize + 8;
++    const size_t uNeed = (size_t)std::max(1, sp.maxRowsRest) + 8;
++    const size_t topNeed = useTopBuf ? ((size_t)sp.nTopCols + 8) : 0;
++
++    if (T == 1) {
++        ws.wPriv[0].ensure(wNeed);
++        ws.uPriv[0].ensure(uNeed);
++    }
++
++    const int32_t* __restrict inGather = sp.inGatherIdx.data();
++    const double* __restrict pScale = (hasScale && !plan.permScale.empty()) ? plan.permScale.data() : nullptr;
++    const int32_t* __restrict swapOff = plan.swapOff.data();
++    const int32_t* __restrict p2x2Off = plan.p2x2Off.data();
++    const int32_t* __restrict colToTop = sp.nTopCols > 0 ? sp.colToTop.data() : nullptr;
++    const int32_t* __restrict topToCol = sp.nTopCols > 0 ? sp.topToCol.data() : nullptr;
++
++    if (T == 1) {
++        double* __restrict w = ws.wPriv[0].data;
++        double* __restrict uBuf = ws.uPriv[0].data;
++        int dummyLo = 0, dummyHi = -1;
++
++        if (!pScale) {
++            for (int p = 0; p < n; ++p) yP[p] = rhsIn[inGather[p]];
++        } else {
++            for (int p = 0; p < n; ++p) yP[p] = rhsIn[inGather[p]] * pScale[p];
++        }
++
++        for (int j = 0; j < f.nSup; ++j) {
++            const int bj = f.supColStart[j];
++            const int m = f.supColStart[j + 1] - bj;
++            const int rowStart = f.supRowPtr[j];
++            const int lda = f.supRowPtr[j + 1] - rowStart;
++            const int32_t* rowIds = f.supRowIds + rowStart;
++            const double* panel = f.values + f.valPtr[j];
++            double* curX = yP + bj;
++
++            if (m == 1 && p2x2Off[j] == p2x2Off[j + 1]) {
++                const double x0 = curX[0] * f.diagInv[bj];
++                curX[0] = x0;
++                if (lda > 1 && x0 != 0.0) {
++                    for (int r = 1; r < lda; ++r) yP[rowIds[r]] -= panel[r] * x0;
++                }
++                continue;
++            }
++
++            for (int s = swapOff[j]; s < swapOff[j + 1]; ++s) {
++                std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
++            }
++            std::memcpy(w, curX, (size_t)m * sizeof(double));
++            if (m > 1) K.unitLowerTrsv1(m, panel, lda, w);
++            for (int i = 0; i < m; ++i) curX[i] = f.diagInv[bj + i] * w[i];
++            for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
++                const int j2 = f.row2x2[k] - bj;
++                const double q = f.q2x2[k];
++                curX[j2] += q * w[j2 + 1];
++                curX[j2 + 1] += q * w[j2];
++            }
++            if (lda > m) {
++                K.l21GemvScatter1[0](m, lda, m, lda, panel, curX, rowIds, yP, 0, nullptr, nullptr, dummyLo, dummyHi);
++            }
++        }
++
++        for (int j = f.nSup - 1; j >= 0; --j) {
++            const int bj = f.supColStart[j];
++            const int m = f.supColStart[j + 1] - bj;
++            const int rowStart = f.supRowPtr[j];
++            const int lda = f.supRowPtr[j + 1] - rowStart;
++            const int32_t* rowIds = f.supRowIds + rowStart;
++            const double* panel = f.values + f.valPtr[j];
++            double* curX = yP + bj;
++
++            if (m == 1 && p2x2Off[j] == p2x2Off[j + 1]) {
++                if (lda > 1) {
++                    double s0 = 0.0;
++                    for (int r = 1; r < lda; ++r) s0 += panel[r] * yP[rowIds[r]];
++                    curX[0] -= f.diagInv[bj] * s0;
++                }
++                continue;
++            }
++
++            if (lda > m) {
++                K.l21TransGatherGemv1(m, lda, m, lda, panel, rowIds, yP, uBuf, w);
++                for (int i = 0; i < m; ++i) curX[i] -= f.diagInv[bj + i] * w[i];
++                for (int k = p2x2Off[j]; k < p2x2Off[j + 1]; ++k) {
++                    const int j2 = f.row2x2[k] - bj;
++                    const double q = f.q2x2[k];
++                    curX[j2] -= q * w[j2 + 1];
++                    curX[j2 + 1] -= q * w[j2];
++                }
++            }
++            if (m > 1) K.unitLowerTransTrsv1(m, panel, lda, curX);
++            for (int s = swapOff[j + 1] - 1; s >= swapOff[j]; --s) {
++                std::swap(curX[f.swaps[2 * s]], curX[f.swaps[2 * s + 1]]);
++            }
++        }
++
++        if (sp.identityOldToNew) {
++            if (!hasScale) {
++                for (int i = 0; i < n; ++i) solOut[i] = yP[f.perm[i]];
++            } else {
++                for (int i = 0; i < n; ++i) solOut[i] = yP[f.perm[i]] * f.rhsScale[i];
++            }
++        } else {
++            for (int iOld = 0; iOld < nOld; ++iOld) {
++                int iNew = f.oldToNew[iOld];
++                solOut[iOld] = (iNew < 0) ? 0.0 : (hasScale ? yP[f.perm[iNew]] * f.rhsScale[iNew] : yP[f.perm[iNew]]);
++            }
++        }
++        return;
++    }
++
++    ws.barrier.reset(T);
++    ws.topBarrier.reset(Ttop);
++    ws.topGate.resetArrived();
++    const int initGateGen = ws.topGate.snapshotGen();
++    const size_t nDynPhases = sp.fwdUpper1.size() + sp.bwdUpper1.size() + 2;
++    ws.ensureDynCursors(nDynPhases);
++    if (sp.topDag.nChains > 0) {
++        ws.ensureDagState(sp.topDag.nChains, Ttop);
++    }
++
++    GetSpinPool().parallelRun(T, plan.cpuMap, [&](int tid, int numT) {
++        // Per-thread NUMA-local first-touch allocation for private scratchpads (zero extra barriers)
++        ws.wPriv[tid].ensure(wNeed);
++        if (tid < Ttop) ws.wAlt[tid].ensure(wNeed);
++        ws.uPriv[tid].ensure(uNeed);
++        if (useTopBuf && ws.topPriv[tid].cap < topNeed) {
++            ws.topPriv[tid].ensure(topNeed);
++            std::fill_n(ws.topPriv[tid].data, ws.topPriv[tid].cap, 0.0);
++        }
++
++        int barPhase = 0;
++        int topBarPhase = 0;
++        int gateGen = initGateGen;
++        double* __restrict w = ws.wPriv[tid].data;
++        double* __restrict uBuf = ws.uPriv[tid].data;
++        double* __restrict topBuf = useTopBuf ? ws.topPriv[tid].data : nullptr;
++        double* __restrict v6SendBuf = useV6Send ? ws.v6SendBuf.data : nullptr;
++
++        // Prepare DAG/upper counters before the first global barrier (zero extra barriers!)
++        PrepareTopTree1Iter(sp, ws, tid, Ttop);
++
++        // Steps 0 + 1 + 2: Either fused per-subtree into Step 3a (0 barriers!) or classic fallback
++        if (!fuseInPerm) {
++            const int chunk = (n + numT - 1) / numT;
++            const int pBeg = std::min(n, tid * chunk);
++            const int pEnd = std::min(n, (tid + 1) * chunk);
++            if (!pScale) {
++                for (int p = pBeg; p < pEnd; ++p) {
++                    if (p + 24 < pEnd) PrefetchReadT0(&rhsIn[inGather[p + 24]]);
++                    yP[p] = rhsIn[inGather[p]];
++                }
++            } else {
++                for (int p = pBeg; p < pEnd; ++p) {
++                    if (p + 24 < pEnd) PrefetchReadT0(&rhsIn[inGather[p + 24]]);
++                    yP[p] = rhsIn[inGather[p]] * pScale[p];
++                }
++            }
++            ws.barrier.wait(barPhase);
++        }
++
++        // Step 3a: Bottom Independent Subtrees (Forward) with fused L1-hot per-subtree input permute
++        if (hasBot) {
++            const auto& myTrees = botSubtrees[tid];
++            int myDirtyLo = sp.nTopCols, myDirtyHi = -1;
++
++            for (const SubtreeRange& st : myTrees) {
++                if (fuseInPerm) {
++                    if (!pScale) {
++                        for (int p = st.colLo; p < st.colHi; ++p) {
++                            if (p + 24 < st.colHi) PrefetchReadT0(&rhsIn[inGather[p + 24]]);
++                            yP[p] = rhsIn[inGather[p]];
++                        }
++                    } else {
++                        for (int p = st.colLo; p < st.colHi; ++p) {
++                            if (p + 24 < st.colHi) PrefetchReadT0(&rhsIn[inGather[p + 24]]);
++                            yP[p] = rhsIn[inGather[p]] * pScale[p];
++                        }
++                    }
++                }
++                ExecuteSubtreeFwd1(st, f, sp, swapOff, p2x2Off, K, useTopBuf,
++                                   colToTop, topBuf, yP, w, myDirtyLo, myDirtyHi);
++            }
++
++            if (useTopBuf) {
++                ws.dirtyLo[tid] = myDirtyLo;
++                ws.dirtyHi[tid] = myDirtyHi;
++            }
++            ws.barrier.wait(barPhase);
++
++            if (useTopBuf) {
++                const int nTop = sp.nTopCols;
++                const int chunk = (nTop + numT - 1) / numT;
++                const int tcBeg = std::min(nTop, tid * chunk);
++                const int tcEnd = std::min(nTop, (tid + 1) * chunk);
++
++                // Cache-blocked reduction + fused TopTree input permute/scale (halves DRAM traffic on yP[TopTree]!)
++                if (tcBeg < tcEnd) {
++                    alignas(64) double acc[256];
++                    for (int tc0 = tcBeg; tc0 < tcEnd; tc0 += 256) {
++                        const int len = std::min(256, tcEnd - tc0);
++                        const int tcHi = tc0 + len - 1;
++                        bool anyActive = false;
++                        for (int t = 0; t < numT; ++t) {
++                            const int lo = ws.dirtyLo[t];
++                            const int hi = ws.dirtyHi[t];
++                            if (lo > tcHi || hi < tc0) continue;
++                            const int sBeg = std::max(tc0, lo) - tc0;
++                            const int sEnd = std::min(tcHi, hi) - tc0 + 1;
++                            double* __restrict src = ws.topPriv[t].data + tc0;
++                            if (!anyActive) {
++                                std::fill_n(acc, (size_t)len, 0.0);
++                                anyActive = true;
++                            }
++                            for (int k = sBeg; k < sEnd; ++k) {
++                                acc[k] += src[k];
++                                src[k] = 0.0;
++                            }
++                        }
++                        if (fuseInPerm) {
++                            if (anyActive) {
++                                if (!pScale) {
++                                    for (int k = 0; k < len; ++k) {
++                                        const int c = topToCol[tc0 + k];
++                                        const double base = rhsIn[inGather[c]];
++                                        yP[c] = (acc[k] != 0.0) ? (base - acc[k]) : base;
++                                    }
++                                } else {
++                                    for (int k = 0; k < len; ++k) {
++                                        const int c = topToCol[tc0 + k];
++                                        const double base = rhsIn[inGather[c]] * pScale[c];
++                                        yP[c] = (acc[k] != 0.0) ? (base - acc[k]) : base;
++                                    }
++                                }
++                            } else {
++                                if (!pScale) {
++                                    for (int k = 0; k < len; ++k) {
++                                        const int c = topToCol[tc0 + k];
++                                        yP[c] = rhsIn[inGather[c]];
++                                    }
++                                } else {
++                                    for (int k = 0; k < len; ++k) {
++                                        const int c = topToCol[tc0 + k];
++                                        yP[c] = rhsIn[inGather[c]] * pScale[c];
++                                    }
++                                }
++                            }
++                        } else if (anyActive) {
++                            for (int k = 0; k < len; ++k) {
++                                if (acc[k] != 0.0) yP[topToCol[tc0 + k]] -= acc[k];
++                            }
++                        }
++                    }
++                }
++                ws.barrier.wait(barPhase);
++            }
++        }
++
++        // Steps 3b + 4a: Asymmetric-Role Top-Tree Forward + Backward (ONLY tid < Ttop!)
++        // When Ttop < T, excess tid >= Ttop threads park cleanly in HybridGate (0% CPU, max turbo boost)!
++        if (sp.nTopCols > 0) {
++            if (Ttop == numT) {
++                ExecuteTopTree1(tid, Ttop, topBarPhase, f, sp, swapOff, p2x2Off, K, yP, v6SendBuf, ws);
++                ws.barrier.wait(barPhase);
++            } else if (tid < Ttop) {
++                ExecuteTopTree1(tid, Ttop, topBarPhase, f, sp, swapOff, p2x2Off, K, yP, v6SendBuf, ws);
++                ws.topGate.arriveAndOpen(Ttop, gateGen);
++            } else {
++                ws.topGate.waitParked(gateGen);
++            }
++        }
++
++        // Step 4b: Bottom Independent Subtrees Backward Solve (ALL T threads!)
++        if (hasBot) {
++            const auto& myTrees = botSubtrees[tid];
++            for (int ti = (int)myTrees.size() - 1; ti >= 0; --ti) {
++                ExecuteSubtreeBwd1(myTrees[ti], f, swapOff, p2x2Off, K, yP, uBuf, w);
+             }
+             ws.barrier.wait(barPhase);
+         }

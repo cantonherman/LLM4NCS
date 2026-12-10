@@ -1,9 +1,10 @@
 # Offline Git History Snapshot
 
-> Auto-generated at 2026-12-10 05:38:09 UTC from branch `main` (`7f3b130`) so offline ZIP recipients can inspect full project history without `.git/`.
+> Auto-generated at 2026-12-10 10:47:35 UTC from branch `main` (`19e029a`) so offline ZIP recipients can inspect full project history without `.git/`.
 
 ## Version Tags
 ```text
+v5.2 | db0ed1b | 2026-12-10 | Release v5.2: v5 wrap-up — L1-tiled dense L21, STLF-free L21^T, ARM64 4-NUMA stability & weighted top-tree scheduling
 v5.1 | 9566b87 | 2026-12-09 | v5.1: zero-memset compliance, multi-NUMA unconstrained Auto affinity, 128-row pure-register AVX-512, unpredicated SVE, parallel permScale & balanced bigNodes
 v5.0 | becb565 | 2026-12-08 | v5.0: C++17 zero-warning contract, NUMA-local Auto affinity, SVE & dense-panel tiling, SymbolicPlan reuse, balanced bigNodes
 v4.0 | 008eab8 | 2026-12-07 | v4.0: Cross-architecture (x86_64 AVX512/AVX2 + ARM64 SVE/NEON + Scalar) adaptive solver & dual-channel iterative refinement
@@ -12,9 +13,52 @@ v3.1-baseline | 5ea95d7 | 2026-12-05 | v3.1: external LDL backsolve module with 
 
 ## Full Commit Graph & File Stats
 ```text
-*   7f3b130 2026-12-10 lx (HEAD -> main) — Merge feat/v5.2-dense-numa-stability: release v5.2
+*   19e029a 2026-12-10 lx (HEAD -> main) — Merge branch 'feat/v6.0-dataflow-overlap' into main (v6.0)
 |\  
-| * 73c1c9d 2026-12-10 lx (feat/v5.2-dense-numa-stability) — docs(v5.2): archive worker02 A/B logs, update CHANGELOG/EXPERIMENT_LOG/README and add releases/v5.2/REPORT.md| | 
+| * b60a6ff 2026-12-10 lx (feat/v6.0-dataflow-overlap) — feat(v6.0): single-RHS dataflow DAG, Roofline L3 HybridGate, zero-atomic SpMV & subtree-pipelined Solve+IR
+|/  |   
+|    CHANGELOG.md                    |   46 +
+|    README.md                       |  100 +-
+|    bench/benchmark_v6_ir.cpp       |  298 +++++
+|    bench/ir_shim.cpp               |   19 +
+|    docs/EXPERIMENT_LOG.md          |   35 +
+|    logs/v6.0/core19_t16_v52.csv    |   20 +
+|    logs/v6.0/core19_t16_v60_o2.csv |   20 +
+|    logs/v6.0/core19_t16_v60_o3.csv |   20 +
+|    logs/v6.0/ir10_ab.csv           |   51 +
+|    logs/v6.0/isa4_avx2_t16_v52.csv |    5 +
+|    logs/v6.0/isa4_avx2_t16_v60.csv |    5 +
+|    logs/v6.0/mrhs6_t16_n4_v52.csv  |    7 +
+|    logs/v6.0/mrhs6_t16_n4_v60.csv  |    7 +
+|    logs/v6.0/scale9_t16_d1_v52.csv |   10 +
+|    logs/v6.0/scale9_t16_d1_v60.csv |   10 +
+|    logs/v6.0/scale9_t32_d0_v52.csv |   10 +
+|    logs/v6.0/scale9_t32_d0_v60.csv |   10 +
+|    logs/v6.0/scale9_t32_d1_v52.csv |   10 +
+|    logs/v6.0/scale9_t32_d1_v60.csv |   10 +
+|    logs/v6.0/scale9_t8_d0_v52.csv  |   10 +
+|    logs/v6.0/scale9_t8_d0_v60.csv  |   10 +
+|    releases/v6.0/REPORT.md         |  129 +++
+|    scripts/make_release_bundle.sh  |    2 +
+|    src/iter_refine.hpp             | 1115 ++++++++++++++++++-
+|    src/ncs_ext_backsolve.cpp       |   66 +-
+|    src/platform_arch.hpp           |  218 +++-
+|    src/solve_plan.hpp              | 2083 ++++++++++++++++++++++++++---------
+|    tests/test_v6_unit_ir.cpp       |  505 +++++++++
+|    28 files changed, 4245 insertions(+), 586 deletions(-)
+
+* 71c3181 2026-12-10 lx (tag: v5.2, origin/main) — chore(releases): generate v5.2 offline delivery bundle (VERSION, SHA256SUMS, RELEASE_MANIFEST.md, diff_from_v5.1.patch, GIT_HISTORY.md)| 
+|  SHA256SUMS                         |    6 +-
+|  VERSION                            |    2 +-
+|  releases/GIT_HISTORY.md            |   36 +-
+|  releases/v5.2/RELEASE_MANIFEST.md  |   51 +
+|  releases/v5.2/SHA256SUMS           |    6 +
+|  releases/v5.2/diff_from_v5.1.patch | 2681 ++++++++++++++++++++++++++++++++++
+|  6 files changed, 2774 insertions(+), 8 deletions(-)
+
+*   7f3b130 2026-12-10 lx — Merge feat/v5.2-dense-numa-stability: release v5.2
+|\  
+| * 73c1c9d 2026-12-10 lx (origin/feat/v5.2-dense-numa-stability, feat/v5.2-dense-numa-stability) — docs(v5.2): archive worker02 A/B logs, update CHANGELOG/EXPERIMENT_LOG/README and add releases/v5.2/REPORT.md| | 
 | |  CHANGELOG.md                           | 37 ++++++++++++
 | |  README.md                              | 31 +++++-----
 | |  docs/EXPERIMENT_LOG.md                 | 61 +++++++++++++++++++
@@ -31,7 +75,7 @@ v3.1-baseline | 5ea95d7 | 2026-12-05 | v3.1: external LDL backsolve module with 
 |    src/solve_plan.hpp    |  237 ++++---
 |    3 files changed, 1590 insertions(+), 495 deletions(-)
 
-* 0c2291e 2026-12-09 lx (tag: v5.1, origin/main) — chore(releases): generate v5.1 offline delivery bundle (VERSION, SHA256SUMS, RELEASE_MANIFEST.md, diff_from_v5.0.patch, GIT_HISTORY.md)| 
+* 0c2291e 2026-12-09 lx (tag: v5.1) — chore(releases): generate v5.1 offline delivery bundle (VERSION, SHA256SUMS, RELEASE_MANIFEST.md, diff_from_v5.0.patch, GIT_HISTORY.md)| 
 |  SHA256SUMS                         |    3 +
 |  VERSION                            |    2 +-
 |  releases/GIT_HISTORY.md            |   44 +-
