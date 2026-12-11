@@ -1,9 +1,10 @@
 # Offline Git History Snapshot
 
-> Auto-generated at 2026-12-10 10:47:35 UTC from branch `main` (`19e029a`) so offline ZIP recipients can inspect full project history without `.git/`.
+> Auto-generated at 2026-12-11 08:56:57 UTC from branch `main` (`0f9a947`) so offline ZIP recipients can inspect full project history without `.git/`.
 
 ## Version Tags
 ```text
+v6.0 | 692baa5 | 2026-12-10 | Release v6.0: Single-RHS Barrier-Free Dataflow DAG, Roofline L3 HybridGate & Subtree-Pipelined Solve+IR
 v5.2 | db0ed1b | 2026-12-10 | Release v5.2: v5 wrap-up — L1-tiled dense L21, STLF-free L21^T, ARM64 4-NUMA stability & weighted top-tree scheduling
 v5.1 | 9566b87 | 2026-12-09 | v5.1: zero-memset compliance, multi-NUMA unconstrained Auto affinity, 128-row pure-register AVX-512, unpredicated SVE, parallel permScale & balanced bigNodes
 v5.0 | becb565 | 2026-12-08 | v5.0: C++17 zero-warning contract, NUMA-local Auto affinity, SVE & dense-panel tiling, SymbolicPlan reuse, balanced bigNodes
@@ -13,9 +14,36 @@ v3.1-baseline | 5ea95d7 | 2026-12-05 | v3.1: external LDL backsolve module with 
 
 ## Full Commit Graph & File Stats
 ```text
-*   19e029a 2026-12-10 lx (HEAD -> main) — Merge branch 'feat/v6.0-dataflow-overlap' into main (v6.0)
+*   0f9a947 2026-12-11 lx (HEAD -> main) — Merge branch 'feat/v6.1-internal-x86-opt' into main (v6.1)
 |\  
-| * b60a6ff 2026-12-10 lx (feat/v6.0-dataflow-overlap) — feat(v6.0): single-RHS dataflow DAG, Roofline L3 HybridGate, zero-atomic SpMV & subtree-pipelined Solve+IR
+| * 7b366f1 2026-12-11 lx (feat/v6.1-internal-x86-opt) — feat(v6.1): zero-fault cold re-Factorize, 16KB L1 dense SIMD, 2-NUMA localization & full-chip affinity/Roofline fixes
+|/  |   
+|    CHANGELOG.md              |  30 ++
+|    README.md                 |   7 +-
+|    docs/EXPERIMENT_LOG.md    |  24 ++
+|    logs/v6.1/metis_w02.csv   |  16 +
+|    logs/v6.1/metis_w03.csv   |  58 ++++
+|    logs/v6.1/scotch_w03.csv  |  37 ++
+|    releases/v6.1/REPORT.md   | 180 ++++++++++
+|    src/iter_refine.hpp       |  10 +-
+|    src/platform_arch.hpp     |  63 ++--
+|    src/simd_kernels.hpp      | 204 +++++++++--
+|    src/solve_plan.hpp        | 779 ++++++++++++++++++++++++++++++------------
+|    tests/test_v6_unit_ir.cpp |  34 ++
+|    12 files changed, 1173 insertions(+), 269 deletions(-)
+
+* 6803996 2026-12-10 lx (tag: v6.0, origin/main) — chore(release): add v6.0 offline delivery bundle, SHA256SUMS and manifest| 
+|  SHA256SUMS                         |    8 +-
+|  VERSION                            |    2 +-
+|  releases/GIT_HISTORY.md            |   52 +-
+|  releases/v6.0/RELEASE_MANIFEST.md  |   71 +
+|  releases/v6.0/SHA256SUMS           |    8 +
+|  releases/v6.0/diff_from_v5.2.patch | 3882 ++++++++++++++++++++++++++++++++++
+|  6 files changed, 4015 insertions(+), 8 deletions(-)
+
+*   19e029a 2026-12-10 lx — Merge branch 'feat/v6.0-dataflow-overlap' into main (v6.0)
+|\  
+| * b60a6ff 2026-12-10 lx (origin/feat/v6.0-dataflow-overlap, feat/v6.0-dataflow-overlap) — feat(v6.0): single-RHS dataflow DAG, Roofline L3 HybridGate, zero-atomic SpMV & subtree-pipelined Solve+IR
 |/  |   
 |    CHANGELOG.md                    |   46 +
 |    README.md                       |  100 +-
@@ -47,7 +75,7 @@ v3.1-baseline | 5ea95d7 | 2026-12-05 | v3.1: external LDL backsolve module with 
 |    tests/test_v6_unit_ir.cpp       |  505 +++++++++
 |    28 files changed, 4245 insertions(+), 586 deletions(-)
 
-* 71c3181 2026-12-10 lx (tag: v5.2, origin/main) — chore(releases): generate v5.2 offline delivery bundle (VERSION, SHA256SUMS, RELEASE_MANIFEST.md, diff_from_v5.1.patch, GIT_HISTORY.md)| 
+* 71c3181 2026-12-10 lx (tag: v5.2) — chore(releases): generate v5.2 offline delivery bundle (VERSION, SHA256SUMS, RELEASE_MANIFEST.md, diff_from_v5.1.patch, GIT_HISTORY.md)| 
 |  SHA256SUMS                         |    6 +-
 |  VERSION                            |    2 +-
 |  releases/GIT_HISTORY.md            |   36 +-
