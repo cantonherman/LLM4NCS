@@ -11,7 +11,7 @@ Cross-architecture (`x86_64` AVX-512 / AVX2+FMA & `aarch64` SVE / NEON + Scalar)
 ├── README.md                        # Project overview, build & benchmark guide
 ├── VERSION                          # Current release version & commit SHA
 ├── SHA256SUMS                       # Verifiable SHA-256 checksums for core delivery files
-├── CHANGELOG.md                     # Cumulative version release notes (v3.1 -> v4.0 -> v5.0 -> v5.1 -> v5.2 -> v6.0)
+├── CHANGELOG.md                     # Cumulative version release notes (v3.1 -> v4.0 -> v5.0 -> v5.1 -> v5.2 -> v6.0 -> v6.1)
 ├── build.sh                         # Portable C++17 -Wall -Wextra -Werror shared-library build script
 ├── src/                             # Core delivery sources
 │   ├── platform_arch.hpp            # [Core] C++17 lock-free atomics, Roofline L3 elastic budget, HybridGate, WorkDeque & NUMA placement
@@ -24,6 +24,11 @@ Cross-architecture (`x86_64` AVX-512 / AVX2+FMA & `aarch64` SVE / NEON + Scalar)
 │   └── NcsLdlExtRefine.h            # C ABI header for unified Solve + Iterative Refinement
 ├── releases/                        # Unified per-version offline delivery bundles (ZIP-friendly!)
 │   ├── GIT_HISTORY.md               # Offline git tag & commit history snapshot
+│   ├── v6.1/
+│   │   ├── REPORT.md                # Issue #1 cold-refac, dense SIMD & multi-NUMA/full-chip tuning report
+│   │   ├── RELEASE_MANIFEST.md      # Commit SHA, SHA-256 checksums, changed files & git log snapshot
+│   │   ├── SHA256SUMS               # Core delivery checksums (`sha256sum -c releases/v6.1/SHA256SUMS`)
+│   │   └── diff_from_v6.0.patch     # Unified code diff vs v6.0 for offline review/patching
 │   ├── v6.0/
 │   │   ├── REPORT.md                # Full v6.0 dataflow overlap, 32-core scaling & pipelined IR delivery report
 │   │   ├── RELEASE_MANIFEST.md      # Commit SHA, SHA-256 checksums, changed files & git log snapshot

@@ -186,3 +186,27 @@
   - `T=32 det=0`：**`5.968x`** vs NatIR / **`1.754x (+75.44%)`** vs `v5.2 IR`（**10/10 全胜**）；
   - `T=32 det=1`（10/10 位级对齐）：**`5.254x`** vs NatIR / **`1.994x (+99.41%)`** vs `v5.2 IR`（**10/10 全胜**）。
 - **测试与合规**：`tests/test_v6_unit_ir.cpp` 在 `auto`/`avx2`/`scalar` 下全部 0 失败（含 9 矩阵步1/2 强制发散位级回滚、`ctx->hasMatrix` 3.7.3 钩子）；0 `memset`、0 `ctx->reserved[]`、`-std=c++17 -O2/-O3 -Wall -Wextra -Werror` 零告警；全部计算节点 `worker01/02/03` 已确认关停（`drained`）。
+
+---
+
+## [v6.1] 2026-12-11 — 响应内部实测反馈（GitHub Issue #1）冷路径、稠密内核与满核调度精修实验日志
+
+### 1. Issue #1 根因复现与分阶段剖析
+按照 NCSolver 内部 76 核 2-NUMA Xeon 测试协议（`METIS` + `deterministicParallel=true` + 重分解单次冷解 `refac1`），对全部退化点开展分阶段剖析：
+1. **`BuildNumericPlan` 冷路径占比惊人**：`plan->permScale.resize(f.n)` 每次重分解触发单线程 `mmap` + C++ 零初始化（`boyd1 2.03ms` vs 回代 `0.38ms`；`Spielman_k300 31.8ms`；`Spielman_k500 165.3ms`；`Spielman_k600 ~330ms`），叠加 `numSwapPairs==0`/`num2x2==0` 时无效分配扫描 `swapOff`/`p2x2Off`，以及 `wDiv = min(T, 20)` 引起的 32t 底树不均衡（`1.28x`）。
+2. **`cond-mat-2005` 顶树 81.3% 屏障风暴**：`maxM=40, topLv=213, bigLv=184, dagChains=1`，`mp >= 48` 阻塞了全部 184 个大节点重叠，叠加 `dagChains=1` 无效 DAG 开销与 2-NUMA 跨槽 UPI 同步抖动。
+3. **32t 稠密大因子 `tid==0` 过载与 `fwdUseRowPart` 碎片化**：无守卫的 `fwdOverlapNext`/`bwdLookaheadNext` 在 `Cube_Coup_dt6`（25/26 层关键路径 +35%）与 `nlpkkt80`（22/23 层 +30%）上使 `tid==0` 单核过载。
+
+### 2. 第一轮独占节点验证暴露的 `T=32` 隐藏缺陷与根治
+首轮 24 矩阵独占节点复测中，`T=8`（`v6.1/v5.2 = 0.8504`）与 `T=16`（`0.8109`）已大幅领先，但 `T=32` 暴露出三处从 `v6.0` 延续至今的深层缺陷，经隔离诊断全部实证根治：
+1. **单 NUMA 满核（`T == totalPhysCores = 32`）9-on-8 CCD 碰撞**：`PersistentSpinPool` 仅绑工作线程 `1..31` 未迁移主线程 `tid==0`，导致某 CCD 9 线程争抢 8 物理核及首次 `pthread_setaffinity_np` 迁移毛刺。恢复单 NUMA `T >= totalPhysCores → -1` 后立竿见影：`Si41Ge41H72 193.8→180.6ms`、`Long_Coup_dt0 613.2→570.0ms`、`boyd1 7.54→0.19ms`、`cond-mat-2005` 首解 `82.28→5.50ms`；而 `T=8/16` 完整保留 4-CCD 带宽摊平。
+2. **Roofline `bwThreshold` 误限流与极小顶树 `HybridGate` 唤醒风暴**：`L3/4`（8.4MB/层）误将 `mouse_gene`（6.0MB/层, 190M）限流至 8/16 核（`86ms/54ms` vs 满核 `33–37ms`），而 `boyd1`（`topWork=16K`）/`boyd2`（`607`）触发 `HybridGate` 短自旋（`1024` 次 ≈ 4us）导致 24 线程 futex 唤醒风暴。将 `bwThreshold` 校准为 `clamp(L3/16, 200K, 328K)`、单 NUMA `nBigLevels>=16` 保满核、`topWork<64K` 免 `HybridGate`、`waitParked` 自旋增至 `16384` 次，并收紧 `bwdUseDyn` 均衡上限至 `maxW <= 1.5 * avgThreadW`。
+
+### 3. 第二轮最终独占节点全量验证（`worker02` + `worker03`, Slurm `--exclusive`, `logs/v6.1/`）
+- **24 矩阵 METIS `det=1`（`refac1` 冷重分解首解口径，72/72 位级对齐 `det_exact=1`）**：
+  - `T=8`：`v6.1/v5.2 = 0.8472`（**13 胜 / 11 平 / 0 负**）、`v6.1/v6.0 = 0.8706`、对 Native32 `4.51x`（`v5.2` `3.82x`）；稳态 `0.9607`。
+  - `T=16`：`v6.1/v5.2 = 0.7168`（**19 胜 / 4 平 / 1 负**）、`v6.1/v6.0 = 0.6474`、对 Native32 `5.97x`（`v5.2` `4.28x`）；稳态 `0.8864`。
+  - `T=32`：`v6.1/v5.2 = 0.8181`（**14 胜 / 4 平 / 6 负**）、`v6.1/v6.0 = 0.6752`、对 Native32 `6.23x`（`v5.2` `5.10x` / `v6.0` `4.21x`）；稳态 `0.9901`（对 `v6.0` `0.8704`）。
+  - 代表逆转：`Spielman_k600`（8t `0.474x` / 16t `0.316x` / 32t `0.267x`）、`cond-mat-2005`（8t `0.789x` / 16t `0.137x` / 32t `0.947x`）、`boyd1`（8t `0.784x` / 16t `0.564x` / 32t `0.238x` vs v6.0）、`mouse_gene` 32t `86.29→37.27ms`、`nlpkkt120` 32t 稳态 `1325.68→1222.88ms`（`-103ms`）、`Cube_Coup_dt0/dt6` 32t 稳态 `0.926x/0.913x` vs v6.0。
+- **6 矩阵 SCOTCH 回归（36/36 `det_exact=1`）**：`det=0` `T=8/16/32` 稳态 `0.979/0.977/0.955`；`det=1` `T=8/16/32` 稳态 `1.010/0.976/0.956`。
+- **合规与清理**：`tests/test_v6_unit_ir.cpp` 全 3 ISA（`auto`/`avx2`/`scalar`）`fails=0`；`-O2`/`-O3 -Wall -Wextra -Werror` 零告警；0 `memset`、0 `reserved[]`；全部计算节点（`worker02`/`worker03`）已确认关机（`drained`），临时 `/data/shared/lx_v61_bench` 已清空。

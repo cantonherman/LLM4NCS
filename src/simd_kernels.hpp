@@ -390,9 +390,9 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
         return;
     }
     if (m >= 16 && (rEnd - rBeg) >= 128) {
-        alignas(64) double acc[1024];
-        for (int r0 = rBeg; r0 < rEnd; r0 += 1024) {
-            const int len = std::min(1024, rEnd - r0);
+        alignas(64) double acc[2048];
+        for (int r0 = rBeg; r0 < rEnd; r0 += 2048) {
+            const int len = std::min(2048, rEnd - r0);
             if (L21GemvTileColOuter1(m, lda, r0, len, panel, curX, acc)) {
                 ScatterTmpChunk1<Mode>(r0, len, acc, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
             }
@@ -844,6 +844,26 @@ inline bool L21GemvTileColOuter1(int m, int lda, int r0, int len,
         const double* p4 = p3 + lda, *p5 = p4 + lda, *p6 = p5 + lda, *p7 = p6 + lda;
         int k = 0;
         if (!inited) {
+            for (; k + 8 <= len; k += 8) {
+                __m256d a0 = _mm256_mul_pd(_mm256_loadu_pd(p0 + k), vx0);
+                __m256d a1 = _mm256_mul_pd(_mm256_loadu_pd(p0 + k + 4), vx0);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + k), vx1, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + k + 4), vx1, a1);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + k), vx2, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + k + 4), vx2, a1);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + k), vx3, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + k + 4), vx3, a1);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p4 + k), vx4, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p4 + k + 4), vx4, a1);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p5 + k), vx5, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p5 + k + 4), vx5, a1);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p6 + k), vx6, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p6 + k + 4), vx6, a1);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p7 + k), vx7, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p7 + k + 4), vx7, a1);
+                _mm256_storeu_pd(acc + k, a0);
+                _mm256_storeu_pd(acc + k + 4, a1);
+            }
             for (; k + 4 <= len; k += 4) {
                 __m256d a = _mm256_mul_pd(_mm256_loadu_pd(p0 + k), vx0);
                 a = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + k), vx1, a);
@@ -861,6 +881,28 @@ inline bool L21GemvTileColOuter1(int m, int lda, int r0, int len,
             }
             inited = true;
         } else {
+            for (; k + 8 <= len; k += 8) {
+                __m256d a0 = _mm256_loadu_pd(acc + k);
+                __m256d a1 = _mm256_loadu_pd(acc + k + 4);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + k), vx0, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + k + 4), vx0, a1);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + k), vx1, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + k + 4), vx1, a1);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + k), vx2, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + k + 4), vx2, a1);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + k), vx3, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + k + 4), vx3, a1);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p4 + k), vx4, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p4 + k + 4), vx4, a1);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p5 + k), vx5, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p5 + k + 4), vx5, a1);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p6 + k), vx6, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p6 + k + 4), vx6, a1);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p7 + k), vx7, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p7 + k + 4), vx7, a1);
+                _mm256_storeu_pd(acc + k, a0);
+                _mm256_storeu_pd(acc + k + 4, a1);
+            }
             for (; k + 4 <= len; k += 4) {
                 __m256d a = _mm256_loadu_pd(acc + k);
                 a = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + k), vx0, a);
@@ -942,9 +984,9 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
         return;
     }
     if (m >= 16 && (rEnd - rBeg) >= 128) {
-        alignas(64) double acc[1024];
-        for (int r0 = rBeg; r0 < rEnd; r0 += 1024) {
-            const int len = std::min(1024, rEnd - r0);
+        alignas(64) double acc[2048];
+        for (int r0 = rBeg; r0 < rEnd; r0 += 2048) {
+            const int len = std::min(2048, rEnd - r0);
             if (L21GemvTileColOuter1(m, lda, r0, len, panel, curX, acc)) {
                 ScatterTmpChunk1<Mode>(r0, len, acc, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
             }
@@ -1062,8 +1104,8 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
     const int cnt = lda - m;
     if (cnt <= 0) return;
     if (m >= 16 && cnt >= 128) {
-        for (int r0 = m; r0 < lda; r0 += 1024) {
-            const int len = std::min(1024, lda - r0);
+        for (int r0 = m; r0 < lda; r0 += 2048) {
+            const int len = std::min(2048, lda - r0);
             if (!L21GemvTileColOuter1(m, lda, r0, len, panel, curX, outBuf + (r0 - m))) {
                 std::fill_n(outBuf + (r0 - m), (size_t)len, 0.0);
             }
@@ -1158,7 +1200,7 @@ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
     }
     const int cnt = rEnd - rBeg;
     constexpr int kBlock = 2048;
-    const int step = (cnt <= kBlock || m <= 16) ? cnt : kBlock;
+    const int step = (cnt <= kBlock || m <= 8) ? cnt : kBlock;
     for (int k0 = 0; k0 < cnt; k0 += step) {
         const int len = std::min(step, cnt - k0);
         const bool accumulate = (k0 > 0);
@@ -1814,6 +1856,44 @@ inline bool L21GemvTileColOuter1(int m, int lda, int r0, int len,
         const double* p4 = p3 + lda, *p5 = p4 + lda, *p6 = p5 + lda, *p7 = p6 + lda;
         int k = 0;
         if (!inited) {
+            for (; k + 32 <= len; k += 32) {
+                __m512d a0 = _mm512_mul_pd(_mm512_loadu_pd(p0 + k), vx0);
+                __m512d a1 = _mm512_mul_pd(_mm512_loadu_pd(p0 + k + 8), vx0);
+                __m512d a2 = _mm512_mul_pd(_mm512_loadu_pd(p0 + k + 16), vx0);
+                __m512d a3 = _mm512_mul_pd(_mm512_loadu_pd(p0 + k + 24), vx0);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k), vx1, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k + 8), vx1, a1);
+                a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k + 16), vx1, a2);
+                a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k + 24), vx1, a3);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k), vx2, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k + 8), vx2, a1);
+                a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k + 16), vx2, a2);
+                a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k + 24), vx2, a3);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k), vx3, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k + 8), vx3, a1);
+                a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k + 16), vx3, a2);
+                a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k + 24), vx3, a3);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k), vx4, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k + 8), vx4, a1);
+                a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k + 16), vx4, a2);
+                a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k + 24), vx4, a3);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k), vx5, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k + 8), vx5, a1);
+                a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k + 16), vx5, a2);
+                a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k + 24), vx5, a3);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k), vx6, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k + 8), vx6, a1);
+                a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k + 16), vx6, a2);
+                a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k + 24), vx6, a3);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k), vx7, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k + 8), vx7, a1);
+                a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k + 16), vx7, a2);
+                a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k + 24), vx7, a3);
+                _mm512_storeu_pd(acc + k, a0);
+                _mm512_storeu_pd(acc + k + 8, a1);
+                _mm512_storeu_pd(acc + k + 16, a2);
+                _mm512_storeu_pd(acc + k + 24, a3);
+            }
             for (; k + 16 <= len; k += 16) {
                 __m512d a0 = _mm512_mul_pd(_mm512_loadu_pd(p0 + k), vx0);
                 __m512d a1 = _mm512_mul_pd(_mm512_loadu_pd(p0 + k + 8), vx0);
@@ -1860,6 +1940,48 @@ inline bool L21GemvTileColOuter1(int m, int lda, int r0, int len,
             }
             inited = true;
         } else {
+            for (; k + 32 <= len; k += 32) {
+                __m512d a0 = _mm512_loadu_pd(acc + k);
+                __m512d a1 = _mm512_loadu_pd(acc + k + 8);
+                __m512d a2 = _mm512_loadu_pd(acc + k + 16);
+                __m512d a3 = _mm512_loadu_pd(acc + k + 24);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k), vx0, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k + 8), vx0, a1);
+                a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k + 16), vx0, a2);
+                a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k + 24), vx0, a3);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k), vx1, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k + 8), vx1, a1);
+                a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k + 16), vx1, a2);
+                a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k + 24), vx1, a3);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k), vx2, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k + 8), vx2, a1);
+                a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k + 16), vx2, a2);
+                a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k + 24), vx2, a3);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k), vx3, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k + 8), vx3, a1);
+                a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k + 16), vx3, a2);
+                a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k + 24), vx3, a3);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k), vx4, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k + 8), vx4, a1);
+                a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k + 16), vx4, a2);
+                a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p4 + k + 24), vx4, a3);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k), vx5, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k + 8), vx5, a1);
+                a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k + 16), vx5, a2);
+                a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p5 + k + 24), vx5, a3);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k), vx6, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k + 8), vx6, a1);
+                a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k + 16), vx6, a2);
+                a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p6 + k + 24), vx6, a3);
+                a0 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k), vx7, a0);
+                a1 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k + 8), vx7, a1);
+                a2 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k + 16), vx7, a2);
+                a3 = _mm512_fmadd_pd(_mm512_loadu_pd(p7 + k + 24), vx7, a3);
+                _mm512_storeu_pd(acc + k, a0);
+                _mm512_storeu_pd(acc + k + 8, a1);
+                _mm512_storeu_pd(acc + k + 16, a2);
+                _mm512_storeu_pd(acc + k + 24, a3);
+            }
             for (; k + 16 <= len; k += 16) {
                 __m512d a0 = _mm512_loadu_pd(acc + k);
                 __m512d a1 = _mm512_loadu_pd(acc + k + 8);
@@ -1994,9 +2116,9 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
         return;
     }
     if (m >= 16 && (rEnd - rBeg) >= 128) {
-        alignas(64) double acc[1024];
-        for (int r0 = rBeg; r0 < rEnd; r0 += 1024) {
-            const int len = std::min(1024, rEnd - r0);
+        alignas(64) double acc[2048];
+        for (int r0 = rBeg; r0 < rEnd; r0 += 2048) {
+            const int len = std::min(2048, rEnd - r0);
             if (L21GemvTileColOuter1(m, lda, r0, len, panel, curX, acc)) {
                 ScatterTmpChunk1<Mode>(r0, len, acc, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
             }
@@ -2140,8 +2262,8 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
         return;
     }
     if (m >= 16 && cnt >= 128) {
-        for (int r0 = m; r0 < lda; r0 += 1024) {
-            const int len = std::min(1024, lda - r0);
+        for (int r0 = m; r0 < lda; r0 += 2048) {
+            const int len = std::min(2048, lda - r0);
             if (!L21GemvTileColOuter1(m, lda, r0, len, panel, curX, outBuf + (r0 - m))) {
                 std::fill_n(outBuf + (r0 - m), (size_t)len, 0.0);
             }
@@ -2240,7 +2362,7 @@ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
     }
     const int cnt = rEnd - rBeg;
     constexpr int kBlock = 2048;
-    const int step = (cnt <= kBlock || m <= 16) ? cnt : kBlock;
+    const int step = (cnt <= kBlock || m <= 8) ? cnt : kBlock;
     for (int k0 = 0; k0 < cnt; k0 += step) {
         const int len = std::min(step, cnt - k0);
         const bool accumulate = (k0 > 0);
@@ -2281,8 +2403,36 @@ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
             __m512d s2 = _mm512_setzero_pd(), s3 = _mm512_setzero_pd();
             __m512d s4 = _mm512_setzero_pd(), s5 = _mm512_setzero_pd();
             __m512d s6 = _mm512_setzero_pd(), s7 = _mm512_setzero_pd();
+            __m512d t0 = _mm512_setzero_pd(), t1 = _mm512_setzero_pd();
+            __m512d t2 = _mm512_setzero_pd(), t3 = _mm512_setzero_pd();
+            __m512d t4 = _mm512_setzero_pd(), t5 = _mm512_setzero_pd();
+            __m512d t6 = _mm512_setzero_pd(), t7 = _mm512_setzero_pd();
 
             int k = 0;
+            for (; k + 16 <= len; k += 16) {
+                __m512d vu0 = _mm512_load_pd(uBuf + k);
+                __m512d vu1 = _mm512_load_pd(uBuf + k + 8);
+                s0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0 + k), vu0, s0);
+                t0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0 + k + 8), vu1, t0);
+                s1 = _mm512_fmadd_pd(_mm512_loadu_pd(c1 + k), vu0, s1);
+                t1 = _mm512_fmadd_pd(_mm512_loadu_pd(c1 + k + 8), vu1, t1);
+                s2 = _mm512_fmadd_pd(_mm512_loadu_pd(c2 + k), vu0, s2);
+                t2 = _mm512_fmadd_pd(_mm512_loadu_pd(c2 + k + 8), vu1, t2);
+                s3 = _mm512_fmadd_pd(_mm512_loadu_pd(c3 + k), vu0, s3);
+                t3 = _mm512_fmadd_pd(_mm512_loadu_pd(c3 + k + 8), vu1, t3);
+                s4 = _mm512_fmadd_pd(_mm512_loadu_pd(c4 + k), vu0, s4);
+                t4 = _mm512_fmadd_pd(_mm512_loadu_pd(c4 + k + 8), vu1, t4);
+                s5 = _mm512_fmadd_pd(_mm512_loadu_pd(c5 + k), vu0, s5);
+                t5 = _mm512_fmadd_pd(_mm512_loadu_pd(c5 + k + 8), vu1, t5);
+                s6 = _mm512_fmadd_pd(_mm512_loadu_pd(c6 + k), vu0, s6);
+                t6 = _mm512_fmadd_pd(_mm512_loadu_pd(c6 + k + 8), vu1, t6);
+                s7 = _mm512_fmadd_pd(_mm512_loadu_pd(c7 + k), vu0, s7);
+                t7 = _mm512_fmadd_pd(_mm512_loadu_pd(c7 + k + 8), vu1, t7);
+            }
+            s0 = _mm512_add_pd(s0, t0); s1 = _mm512_add_pd(s1, t1);
+            s2 = _mm512_add_pd(s2, t2); s3 = _mm512_add_pd(s3, t3);
+            s4 = _mm512_add_pd(s4, t4); s5 = _mm512_add_pd(s5, t5);
+            s6 = _mm512_add_pd(s6, t6); s7 = _mm512_add_pd(s7, t7);
             for (; k + 8 <= len; k += 8) {
                 __m512d vu = _mm512_load_pd(uBuf + k);
                 s0 = _mm512_fmadd_pd(_mm512_loadu_pd(c0 + k), vu, s0);
@@ -3003,9 +3153,9 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
         return;
     }
     if (m >= 16 && (rEnd - rBeg) >= 128) {
-        alignas(64) double acc[1024];
-        for (int r0 = rBeg; r0 < rEnd; r0 += 1024) {
-            const int len = std::min(1024, rEnd - r0);
+        alignas(64) double acc[2048];
+        for (int r0 = rBeg; r0 < rEnd; r0 += 2048) {
+            const int len = std::min(2048, rEnd - r0);
             if (L21GemvTileColOuter1(m, lda, r0, len, panel, curX, acc)) {
                 ScatterTmpChunk1<Mode>(r0, len, acc, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
             }
@@ -3079,8 +3229,8 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
     const int cnt = lda - m;
     if (cnt <= 0) return;
     if (m >= 16 && cnt >= 128) {
-        for (int r0 = m; r0 < lda; r0 += 1024) {
-            const int len = std::min(1024, lda - r0);
+        for (int r0 = m; r0 < lda; r0 += 2048) {
+            const int len = std::min(2048, lda - r0);
             if (!L21GemvTileColOuter1(m, lda, r0, len, panel, curX, outBuf + (r0 - m))) {
                 std::fill_n(outBuf + (r0 - m), (size_t)len, 0.0);
             }
@@ -3148,7 +3298,7 @@ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
     }
     const int cnt = rEnd - rBeg;
     constexpr int kBlock = 2048;
-    const int step = (cnt <= kBlock || m <= 16) ? cnt : kBlock;
+    const int step = (cnt <= kBlock || m <= 8) ? cnt : kBlock;
     for (int k0 = 0; k0 < cnt; k0 += step) {
         const int len = std::min(step, cnt - k0);
         const bool accumulate = (k0 > 0);
@@ -3886,9 +4036,9 @@ void L21GemvScatter1(int m, int lda, int rBeg, int rEnd,
         return;
     }
     if (m >= 16 && (rEnd - rBeg) >= 128) {
-        alignas(64) double acc[1024];
-        for (int r0 = rBeg; r0 < rEnd; r0 += 1024) {
-            const int len = std::min(1024, rEnd - r0);
+        alignas(64) double acc[2048];
+        for (int r0 = rBeg; r0 < rEnd; r0 += 2048) {
+            const int len = std::min(2048, rEnd - r0);
             if (L21GemvTileColOuter1(m, lda, r0, len, panel, curX, acc)) {
                 ScatterTmpChunk1<Mode>(r0, len, acc, rowIds, x, colHi, colToTop, topBuf, topDirtyLo, topDirtyHi);
             }
@@ -4035,8 +4185,8 @@ inline void L21GemvToBuf1(int m, int lda, const double* __restrict panel,
     const int cnt = lda - m;
     if (cnt <= 0) return;
     if (m >= 16 && cnt >= 128) {
-        for (int r0 = m; r0 < lda; r0 += 1024) {
-            const int len = std::min(1024, lda - r0);
+        for (int r0 = m; r0 < lda; r0 += 2048) {
+            const int len = std::min(2048, lda - r0);
             if (!L21GemvTileColOuter1(m, lda, r0, len, panel, curX, outBuf + (r0 - m))) {
                 std::fill_n(outBuf + (r0 - m), (size_t)len, 0.0);
             }
@@ -4110,7 +4260,7 @@ inline void L21TransGatherGemv1(int m, int lda, int rBeg, int rEnd,
     const int vl2 = 2 * vl;
     const svbool_t ptrue = svptrue_b64();
     constexpr int kBlock = 4096;
-    const int step = (cnt <= kBlock || m <= 16) ? cnt : kBlock;
+    const int step = (cnt <= kBlock || m <= 8) ? cnt : kBlock;
     for (int k0 = 0; k0 < cnt; k0 += step) {
         const int len = std::min(step, cnt - k0);
         const bool accumulate = (k0 > 0);
