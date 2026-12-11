@@ -1,9 +1,10 @@
 # Offline Git History Snapshot
 
-> Auto-generated at 2026-12-11 08:56:57 UTC from branch `main` (`0f9a947`) so offline ZIP recipients can inspect full project history without `.git/`.
+> Auto-generated at 2026-12-11 09:35:29 UTC from branch `main` (`e1090a3`) so offline ZIP recipients can inspect full project history without `.git/`.
 
 ## Version Tags
 ```text
+v6.1 | e89d420 | 2026-12-11 | LLM4NCS v6.1: Issue #1 cold-refac acceleration, dense SIMD micro-kernels, 2-NUMA localization & full-chip 32t fix
 v6.0 | 692baa5 | 2026-12-10 | Release v6.0: Single-RHS Barrier-Free Dataflow DAG, Roofline L3 HybridGate & Subtree-Pipelined Solve+IR
 v5.2 | db0ed1b | 2026-12-10 | Release v5.2: v5 wrap-up — L1-tiled dense L21, STLF-free L21^T, ARM64 4-NUMA stability & weighted top-tree scheduling
 v5.1 | 9566b87 | 2026-12-09 | v5.1: zero-memset compliance, multi-NUMA unconstrained Auto affinity, 128-row pure-register AVX-512, unpredicated SVE, parallel permScale & balanced bigNodes
@@ -14,9 +15,27 @@ v3.1-baseline | 5ea95d7 | 2026-12-05 | v3.1: external LDL backsolve module with 
 
 ## Full Commit Graph & File Stats
 ```text
-*   0f9a947 2026-12-11 lx (HEAD -> main) — Merge branch 'feat/v6.1-internal-x86-opt' into main (v6.1)
+* e1090a3 2026-12-11 lx (HEAD -> main) — fix(v6.1.1): purge legacy reserved[]/memset in NcsLdlExtRefine.h, guard singular rollback, and update full-pipeline integration report| 
+|  CHANGELOG.md              |  11 +++++
+|  README.md                 |   2 +-
+|  include/NcsLdlExtRefine.h |  82 ++++++-------------------------
+|  releases/v6.1.1/REPORT.md | 116 ++++++++++++++++++++++++++++++++++++++++++++
+|  releases/v6.1/REPORT.md   |  12 ++---
+|  src/iter_refine.hpp       |  59 ++++++++++++++--------
+|  6 files changed, 186 insertions(+), 96 deletions(-)
+
+* b2e017d 2026-12-11 lx (tag: v6.1, origin/main) — chore(release): finalize v6.1 offline delivery bundle and SHA256SUMS| 
+|  SHA256SUMS                         |    8 +-
+|  VERSION                            |    2 +-
+|  releases/GIT_HISTORY.md            |   36 +-
+|  releases/v6.1/RELEASE_MANIFEST.md  |   53 +
+|  releases/v6.1/SHA256SUMS           |    8 +
+|  releases/v6.1/diff_from_v6.0.patch | 1846 ++++++++++++++++++++++++++++++++++
+|  6 files changed, 1944 insertions(+), 9 deletions(-)
+
+*   0f9a947 2026-12-11 lx — Merge branch 'feat/v6.1-internal-x86-opt' into main (v6.1)
 |\  
-| * 7b366f1 2026-12-11 lx (feat/v6.1-internal-x86-opt) — feat(v6.1): zero-fault cold re-Factorize, 16KB L1 dense SIMD, 2-NUMA localization & full-chip affinity/Roofline fixes
+| * 7b366f1 2026-12-11 lx (origin/feat/v6.1-internal-x86-opt, feat/v6.1-internal-x86-opt) — feat(v6.1): zero-fault cold re-Factorize, 16KB L1 dense SIMD, 2-NUMA localization & full-chip affinity/Roofline fixes
 |/  |   
 |    CHANGELOG.md              |  30 ++
 |    README.md                 |   7 +-
@@ -32,7 +51,7 @@ v3.1-baseline | 5ea95d7 | 2026-12-05 | v3.1: external LDL backsolve module with 
 |    tests/test_v6_unit_ir.cpp |  34 ++
 |    12 files changed, 1173 insertions(+), 269 deletions(-)
 
-* 6803996 2026-12-10 lx (tag: v6.0, origin/main) — chore(release): add v6.0 offline delivery bundle, SHA256SUMS and manifest| 
+* 6803996 2026-12-10 lx (tag: v6.0) — chore(release): add v6.0 offline delivery bundle, SHA256SUMS and manifest| 
 |  SHA256SUMS                         |    8 +-
 |  VERSION                            |    2 +-
 |  releases/GIT_HISTORY.md            |   52 +-
