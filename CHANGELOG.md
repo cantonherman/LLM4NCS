@@ -1,5 +1,35 @@
 # Changelog — NCS External LDL BackSolve & Iterative Refinement Module
 
+## [v6.1] - 2026-12-11 (Merged from `feat/v6.1-internal-x86-opt`)
+
+### 变更摘要（响应 GitHub Issue #1 内部 x86 集成反馈：零缺页重分解冷路径、稠密 SIMD 微内核升级与跨 NUMA/满核调度精修）
+直接针对 NCSolver 内部 76 核 2-NUMA Intel Xeon（METIS + `deterministicParallel=true` + 重分解单次冷回代）反馈报告（[Issue #1](https://github.com/cantonherman/LLM4NCS/issues/1)）中暴露的四类瓶颈与回归（`Spielman`/`boyd1` 冷重分解、`cond-mat-2005` 跨槽与屏障、`nlpkkt120`/稠密大因子、8t 无增益及单 NUMA 32t 满核亲和与 Roofline 误限流），在不修改任何核心外部接口签名（`BackSolveRefac.cpp` 零改动）且严格遵守 0 `memset`、0 `reserved[]`、`-std=c++17 -O2/-O3 -Wall -Wextra -Werror` 的前提下完成 `v6.1` 全线优化：
+
+### 变更文件清单（相对 `v6.0`）
+- `src/solve_plan.hpp`：
+  - **消除冷重分解 `BuildNumericPlan` 内存页故障风暴**：移除 `permScale` 预分配（`identityOldToNew` 回代路径直接双预取 `rhsIn[idx] * f.rhsScale[idx]`，多步精化按需惰性构建线程安全 `getOrBuildPermScale()`）；`identityOldToNew==true` 时跳过 `newToOld`/`inGatherIdx` 分配（大 $n$ 省 334+ MB）；`numSwapPairs==0`/`num2x2==0` 时零字节零扫描跳过 `swapOff`/`p2x2Off`，非零大 `nSup>=131072` 改为两遍并行前缀和；支持从 `planCache` 中 `use_count()==1` 的同 `sym` 失效计划回收已缺页 `AlignedBuffer`。
+  - **修复 `wDiv` 底树负载均衡截断**：移除 `nSup >= 65536` 下 `wDiv = min(T, 20)` 截断，恢复 `wDiv = T`（消除 `Spielman_k300` 32t 底树 `1.28x` 不均衡）。
+  - **精确关键路径代价守卫 + 解锁中等 `bigChain` 重叠**：前代 `fwdOverlapNext` 与回代 `bwdLookaheadNext` 下调门槛 `mp >= 48 → mp >= 12`（在 `cond-mat-2005` 解锁百余层单大节点重叠、屏障近乎减半），同时增加 `lda - split >= 96*(Ttop-1)` 与精确关键路径不等式守卫（根除 `T=32` 超大 3D 分隔面 `tid==0` 过载）；`TopMacroChainDag` 增加 `dag.nChains >= 2` 守卫。
+  - **步长感知 `fwdUseRowPart` 与受限 `bwdUseDyn`**：`fwdUseRowPart` 引入 `minAvgSlice = max(64, maxLdaLv/128)` 与均衡门限；`bwdUseDyn` 启用 `maxW <= 1.5 * avgThreadW` 确定性动态单屏障分发；`BuildNumericPlan` 计算 `localizeLatencyBound` 标志传给拓扑排布。
+- `src/platform_arch.hpp`：
+  - **2-NUMA 延迟受限小因子单槽本地化 + 多 NUMA Roofline 顶树预算**：在均匀 2-NUMA（Intel Xeon 8378C）上，大因子保持全槽无绑核满带宽，但对 `localizeLatencyBound`（`<256MB && topLv>=32 && 薄顶树` 如 `cond-mat-2005`）锁定至调用方本地槽；`recommendedTopThreads` 推广至多 NUMA（胖顶树保满 `hwCap`，薄大链限单槽 `perNuma=16`，纯薄小顶树限 `8`）。
+  - **修复单 NUMA 满核（`T >= totalPhysCores`）亲和冲突与 Roofline 阈值**：恢复单 NUMA `T >= totalPhysCores → -1`（消除 `tid==0` 未迁移引发的 9-on-8 CCD SMT 碰撞及首调迁移毛刺，同时保留 `T=8/16` 四 CCD 摊平）；将 `bwThreshold` 校准为 `clamp(L3/16, 200K, 328K)`（~2 MB/层），单 NUMA 重 `bigChain`（`nBigLevels>=16`）保满核，微小顶树（`topWork < 64K` 如 `boyd1/boyd2`）免 `HybridGate` 直接返回 `T`；`HybridGate::waitParked` 休眠前自旋提升至 `16384` 次（~60us）。
+- `src/simd_kernels.hpp`：
+  - 5 套后端（AVX-512 / AVX2 / SVE / NEON / Scalar）统一升级 `L21GemvTileColOuter1` 至 **16 KB L1 块（`acc[2048]`）**（保持 `cnt >= 128` 保护小面板寄存器微内核）；
+  - AVX-512 `L21GemvTileColOuter1` 升级 **4 累加器（`k+=32`）**、AVX2 升级 **2 累加器（`k+=8`）**；AVX-512 `L21TransGatherGemv1` 升级 **双累加器（`k+=16`, 16 ZMM）**，同时收紧 `kBlock` 门槛 `m <= 16 → m <= 8`。
+- `src/iter_refine.hpp` & `tests/test_v6_unit_ir.cpp`：适配惰性 `getOrBuildPermScale()` 与 `swapOffPtr()`/`p2x2OffPtr()` 空指针快路径，补充 1-NUMA/2-NUMA 76C Xeon/4-NUMA 160C ARM64 `v6.1` 拓扑单元断言。
+
+### 独占计算节点验证结果（AMD EPYC 9T24 32C, Slurm `--exclusive`, `logs/v6.1/`）
+- **24 矩阵 METIS `det=1`（对齐 Issue #1 重分解冷解 `refac1` 口径，72/72 `det_exact=1`）**：
+  - **`T=8`**：`v6.1/v5.2 = 0.8472`（**-15.3%**，**13 胜 / 11 平 / 0 负**），`v6.1/v6.0 = 0.8706`，对 Native32 加速比 `3.82x → 4.51x`；稳态 `0.9607`；
+  - **`T=16`**：`v6.1/v5.2 = 0.7168`（**-28.3%**，**19 胜 / 4 平 / 1 负**），`v6.1/v6.0 = 0.6474`，对 Native32 加速比 `4.28x → 5.97x`；稳态 `0.8864`；
+  - **`T=32`**：`v6.1/v5.2 = 0.8181`（**-18.2%**），`v6.1/v6.0 = 0.6752`（**-32.5%**），对 Native32 加速比 `5.10x → 6.23x`；稳态 `0.9901`（对 `v6.0` `0.8704`）；
+  - **关键痛点逆转**：`Spielman_k300..k600` `refac1` 全线程组提速 **1.6x–3.7x**（32t `k600 0.267x`）；`cond-mat-2005`（8t `0.789x`、16t `0.137x`、32t `0.947x`）；`boyd1`（8t `0.784x`、16t `0.564x`、32t `0.238x` vs v6.0）；`mouse_gene` 32t 由 `v6.0` `86.29ms` 恢复至 `37.27ms`（`0.432x`）；`nlpkkt120` 8t/16t 全胜且 32t 稳态较 `v6.0` 提速 **-103ms（`0.922x`）**；`Cube_Coup`/`Long_Coup`/`Si41Ge41H72` 全线刷新最优。
+- **6 矩阵 SCOTCH 回归（`det=0/1` × `T=8/16/32`，36/36 `det_exact=1`）**：`det=0`（`0.979/0.977/0.955`）、`det=1`（`1.010/0.976/0.956`）保持稳健领先。
+- **合规与单测**：`tests/test_v6_unit_ir.cpp` 在 `auto`/`avx2`/`scalar` 三种 ISA 下全部 `fails=0`；`-O2`/`-O3 -Wall -Wextra -Werror` 零告警；0 `memset`、0 `reserved[]`。
+
+---
+
 ## [v6.0] - 2026-12-10 (Merged from `feat/v6.0-dataflow-overlap`)
 
 ### 变更摘要（单右端项架构创新：无全局屏障顶树数据流、Roofline L3 弹性调度与回代-迭代精化子树级流水重叠）

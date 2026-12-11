@@ -96,6 +96,40 @@ static int testPlatformPrimitives() {
         expect(t4.recommendedTopThreads(32, 100000000LL, 20, 4) == 32, "4-NUMA 128C T=32 -> 32");
         expect(t4.recommendedTopThreads(64, 100000000LL, 20, 4) == 64, "4-NUMA 128C T=64 -> 64");
         expect(t4.recommendedTopThreads(128, 100000000LL, 20, 4) == 64, "4-NUMA 128C T=128 -> 64");
+
+        // v6.1: 1-NUMA medium bigNode chain (cond-mat-2005) & multi-NUMA thin-top + 2-NUMA Xeon localization
+        expect(t1.recommendedTopThreads(32, 16000000LL, 213, 184) == 32, "1-NUMA 32C T=32 bigChain -> 32");
+        expect(t1.recommendedTopThreads(32, 190000000LL, 252, 242) == 32, "1-NUMA 32C T=32 mouse_gene -> 32");
+        expect(t1.recommendedTopThreads(32, 16000LL, 6, 0) == 32, "1-NUMA 32C T=32 tiny topWork -> 32 (no HybridGate)");
+        auto t1Full = t1.buildAdaptiveDomainAssignment(32, nullptr, 0);
+        expect(t1Full.size() == 32 && t1Full[0] == -1, "1-NUMA 32C full-chip T=32 stays unconstrained (-1)");
+        ncs_ext::CpuTopology xeon2;
+        xeon2.numNumaNodes = 2;
+        xeon2.nL3Domains = 2;
+        xeon2.totalAllowed = 76;
+        xeon2.totalPhysCores = 76;
+        xeon2.l3DomainBytes = 57ULL * 1024ULL * 1024ULL;
+        xeon2.numaIds = {0, 1};
+        xeon2.numaPhysCount = {38, 38};
+        xeon2.domainPhysCount = {38, 38};
+        xeon2.domainNumaIdx = {0, 1};
+        xeon2.numaDist = {10, 20, 20, 10};
+        xeon2.maxNumaDist = 20;
+        expect(xeon2.recommendedTopThreads(32, 16000000LL, 213, 184) == 16, "2-NUMA 76C T=32 thin bigChain -> 16");
+        expect(xeon2.recommendedTopThreads(32, 500000LL, 20, 0) == 8, "2-NUMA 76C T=32 thin small -> 8");
+        expect(xeon2.recommendedTopThreads(32, 500000000LL, 50, 40) == 32, "2-NUMA 76C T=32 fat top -> 32");
+        auto xMapFree = xeon2.buildAdaptiveDomainAssignment(16, nullptr, 512ULL * 1024ULL * 1024ULL, false);
+        expect(xMapFree.size() == 16 && xMapFree[0] == -1, "2-NUMA 76C bandwidth-bound stays unconstrained");
+        auto xMapPin = xeon2.buildAdaptiveDomainAssignment(16, nullptr, 150ULL * 1024ULL * 1024ULL, true);
+        expect(xMapPin.size() == 16 && xMapPin[0] >= 2 && xMapPin[0] == xMapPin[15], "2-NUMA 76C small latency-bound localized to 1 socket");
+
+        ncs_ext::CpuTopology arm4;
+        arm4.numNumaNodes = 4;
+        arm4.totalPhysCores = 160;
+        arm4.l3DomainBytes = 64ULL * 1024ULL * 1024ULL;
+        expect(arm4.recommendedTopThreads(32, 500000LL, 20, 0) == 8, "4-NUMA 160C T=32 thin small -> 8");
+        expect(arm4.recommendedTopThreads(32, 16000000LL, 213, 184) == 16, "4-NUMA 160C T=32 thin bigChain -> 16");
+        expect(arm4.recommendedTopThreads(64, 500000000LL, 50, 40) == 64, "4-NUMA 160C T=64 fat top -> 64");
     }
 
     // 1b. HybridGate stress test: 32 threads (Ttop=16 active, 16 parked sleeping) x 200 rounds

@@ -637,24 +637,33 @@ struct CpuTopology {
     }
 
     // Phase-adaptive elastic thread budget for Top Tree (single-RHS):
-    // Keeps full T when T <= per-NUMA bandwidth saturation (half physical cores on 1-NUMA,
-    // 16*numNumaNodes on multi-NUMA). On full-socket single-NUMA runs (T > halfCores),
-    // uses a roofline L3-domain invariant (avgWorkPerLevel vs half of one L3 domain):
-    //   - Bandwidth-bound fat TopTrees (>= L3/2 per level): keep full T across all L3 domains.
-    //   - Latency-bound thin TopTrees (< L3/2 per level): collapse onto 1 L3 domain (ccdCores)
-    //     and cleanly park excess threads via HybridGate to eliminate cross-CCD barrier storms.
-    int recommendedTopThreads(int T, int64_t topWork, int nTopLevels, int /*nBigLevels*/) const noexcept {
+    // Uses a Roofline L3-domain invariant on BOTH 1-NUMA and multi-NUMA:
+    //   - Tiny top trees (topWork < 64K doubles, e.g. boyd1/boyd2): return full T directly so
+    //     HybridGate never parks excess threads for a sub-20us top tree.
+    //   - Bandwidth-bound fat TopTrees (avgWorkPerLevel >= bwThreshold ~2 MB) or 1-NUMA heavy bigNode
+    //     chains (nBigLevels >= 16, e.g. mouse_gene, cond-mat-2005): preserve full T up to hwCap.
+    //   - Multi-NUMA latency-bound thin bigNode chains (avgWorkPerLevel < bwThreshold && nBigLevels >= 16,
+    //     e.g. cond-mat-2005 on 2-NUMA Xeon / 4-NUMA ARM64): cap to 1 NUMA socket (perNuma) to eliminate
+    //     cross-socket UPI/interconnect barrier storms while preserving bigNode GEMV throughput.
+    //   - Purely thin smallNode top trees (nBigLevels < 16, e.g. Spielman/ca2010/ecology1/darcy003/mario002):
+    //     collapse to 1 L3 domain (ccdCores on 1-NUMA, min(8, perNuma) on multi-NUMA).
+    int recommendedTopThreads(int T, int64_t topWork, int nTopLevels, int nBigLevels) const noexcept {
         if (T <= 1) return 1;
         const int ov = EnvTopThreadsOverride();
         if (ov > 0) return std::clamp(ov, 1, T);
 
+        if (topWork < 65536LL) {
+            return T;
+        }
+
+        const int64_t avgWorkPerLevel = topWork / (int64_t)std::max(1, nTopLevels);
+        const int64_t l3Doubles = (int64_t)(l3DomainBytes / sizeof(double));
+        const int64_t bwThreshold = std::clamp<int64_t>(l3Doubles / 16, 200000LL, 327680LL);
+
         if (numNumaNodes <= 1) {
             const int halfCores = std::max(8, totalPhysCores / 2);
             if (T <= halfCores) return T;
-            const int64_t avgWorkPerLevel = topWork / (int64_t)std::max(1, nTopLevels);
-            const int64_t l3Doubles = (int64_t)(l3DomainBytes / sizeof(double));
-            const int64_t bwThreshold = std::max<int64_t>(500000LL, l3Doubles / 4);
-            if (avgWorkPerLevel >= bwThreshold) {
+            if (avgWorkPerLevel >= bwThreshold || nBigLevels >= 16) {
                 return std::min(T, totalPhysCores);
             }
             const int ccdCores = (!domainPhysCount.empty() && domainPhysCount[0] > 0)
@@ -665,14 +674,18 @@ struct CpuTopology {
 
         const int perNuma = std::min(16, std::max(8, totalPhysCores / (2 * numNumaNodes)));
         const int hwCap = perNuma * numNumaNodes;
-        if (T <= hwCap) return T;
-        return std::clamp(hwCap, 1, T);
+        if (avgWorkPerLevel >= bwThreshold) {
+            return std::clamp(T, 1, hwCap);
+        }
+        const int thinCap = (nBigLevels >= 16) ? perNuma : std::min(8, perNuma);
+        return std::min(T, thinCap);
     }
 
     // Build per-thread domain assignment; -1 indicates unconstrained (restore baseAllowedMask).
     // Indices [0 .. nL3Domains-1] select an L3 domain; [nL3Domains + ni] selects whole NUMA node ni.
     std::vector<int> buildAdaptiveDomainAssignment(int T, const void* factorValues = nullptr,
-                                                   size_t factorBytes = 0) const {
+                                                   size_t factorBytes = 0,
+                                                   bool localizeLatencyBound = false) const {
         if (T <= 0) return {};
         const AffinityPolicy pol = GetAffinityPolicy();
         if (pol == AffinityPolicy::Off || (nL3Domains <= 1 && numNumaNodes <= 1)) {
@@ -730,7 +743,10 @@ struct CpuTopology {
                 // Hierarchical multi-NUMA (e.g. 2-socket x 2-die 4-NUMA ARM64 where intra-socket dist=12,
                 // cross-socket dist=35..40): deterministic socket/page-aware contiguous placement eliminates
                 // cross-socket OS migration jitter and 8-thread remote-barrier overhead.
-                // Uniform 2-NUMA (e.g. 2-socket Intel Xeon, dist=20): leave unconstrained (proven optimal).
+                // Uniform 2-NUMA (e.g. 2-socket Intel Xeon, dist=20): leave large bandwidth-bound factors
+                // unconstrained for full dual-socket DRAM bandwidth, but pin small barrier-bound factors
+                // (e.g. cond-mat-2005: <256 MB, >=32 thin top levels) onto caller's local socket to prevent
+                // cross-UPI barrier storms when all T threads fit inside one socket.
                 if (numNumaNodes >= 4 && maxNumaDist >= 25) {
                     std::vector<int> localSocketNodes;
                     int localSocketCores = 0;
@@ -747,14 +763,19 @@ struct CpuTopology {
                     }
                     return buildPageWeightedNuma();
                 }
+                if (localizeLatencyBound && anchorNi >= 0 && anchorNi < (int)numaPhysCount.size() &&
+                    T <= numaPhysCount[anchorNi]) {
+                    return std::vector<int>(T, nL3Domains + anchorNi);
+                }
                 return std::vector<int>(T, -1);
             }
             // Single-NUMA UMA:
-            // Spread contiguously across L3 domains up to all physical cores (T <= totalPhysCores)
-            // so T=32 on multi-CCD EPYC gets 1 thread/physical core across all CCDs (zero SMT stacking
-            // on critical-path tid==0, and 1-CCD L3 locality when Ttop == ccdCores).
-            // Only leave OS unconstrained when oversubscribing SMT threads (T > totalPhysCores).
-            if (T > totalPhysCores) {
+            // Spread contiguously across L3 domains on partial-chip runs (T < totalPhysCores, e.g. T=8/16
+            // on 32C multi-CCD EPYC) to saturate all CCD memory channels. At full-chip (T >= totalPhysCores),
+            // leave OS unconstrained (-1) because caller thread tid==0 is not migrated by PersistentSpinPool;
+            // pinning workers 1..T-1 into exact per-CCD capacities while tid==0 lands on an arbitrary CCD
+            // causes 9-on-8 SMT stacking and first-call migration storms.
+            if (T >= totalPhysCores) {
                 return std::vector<int>(T, -1);
             }
         }
@@ -873,7 +894,7 @@ struct alignas(64) HybridGate {
     inline void waitParked(int& localGen) noexcept {
         const int nextGen = localGen + 1;
         localGen = nextGen;
-        for (int s = 0; s < 1024; ++s) {
+        for (int s = 0; s < 16384; ++s) {
             if (gen.load(std::memory_order_acquire) == nextGen) return;
             CpuSpinPause();
         }

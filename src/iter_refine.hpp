@@ -1274,7 +1274,7 @@ inline int ExecuteSolveAndRefine1Pipelined(const NcsLdlFactorData& f,
     ws.topBarrier.reset(Ttop);
     ws.topGate.resetArrived();
     const int initGateGen = ws.topGate.snapshotGen();
-    ws.ensureDynCursors(sp.fwdUpper1.size() + sp.bwdUpper1.size() + 2);
+    ws.ensureDynCursors(RequiredDynCursors1(sp));
     if (sp.topDag.nChains > 0) ws.ensureDagState(sp.topDag.nChains, Ttop);
     ws.refIrNeedsNext.val.store(0, std::memory_order_relaxed);
 
@@ -1287,10 +1287,10 @@ inline int ExecuteSolveAndRefine1Pipelined(const NcsLdlFactorData& f,
     double* __restrict localAbs = ws.refLocalAbsAx.data;
     double* __restrict v6SendBuf = useV6Send ? ws.v6SendBuf.data : nullptr;
 
-    const int32_t* __restrict inGather = sp.inGatherIdx.data();
-    const double* __restrict pScale = (hasScale && !plan.permScale.empty()) ? plan.permScale.data() : nullptr;
-    const int32_t* __restrict swapOff = plan.swapOff.data();
-    const int32_t* __restrict p2x2Off = plan.p2x2Off.data();
+    const int32_t* __restrict inGather = sp.identityOldToNew ? f.permInv : sp.inGatherIdx.data();
+    const double* __restrict pScale = hasScale ? plan.getOrBuildPermScale(f) : nullptr;
+    const int32_t* __restrict swapOff = plan.swapOffPtr();
+    const int32_t* __restrict p2x2Off = plan.p2x2OffPtr();
     const int32_t* __restrict colToTop = sp.colToTop.data();
     const int32_t* __restrict topToCol = sp.topToCol.data();
     const int64_t* __restrict aRowPtr = pcsr.rowPtr.data();
