@@ -11,7 +11,7 @@ Cross-architecture (`x86_64` AVX-512 / AVX2+FMA & `aarch64` SVE / NEON + Scalar)
 ├── README.md                        # Project overview, build & benchmark guide
 ├── VERSION                          # Current release version & commit SHA
 ├── SHA256SUMS                       # Verifiable SHA-256 checksums for core delivery files
-├── CHANGELOG.md                     # Cumulative version release notes (v3.1 -> v4.0 -> v5.0 -> v5.1 -> v5.2 -> v6.0 -> v6.1)
+├── CHANGELOG.md                     # Cumulative version release notes (v3.1 -> v4.0 -> v5.0 -> v5.1 -> v5.2 -> v6.0 -> v6.1 -> v6.1.1)
 ├── build.sh                         # Portable C++17 -Wall -Wextra -Werror shared-library build script
 ├── src/                             # Core delivery sources
 │   ├── platform_arch.hpp            # [Core] C++17 lock-free atomics, Roofline L3 elastic budget, HybridGate, WorkDeque & NUMA placement

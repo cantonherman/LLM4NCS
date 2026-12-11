@@ -1299,7 +1299,7 @@ inline int ExecuteSolveAndRefine1Pipelined(const NcsLdlFactorData& f,
 
     // Shared IR control state updated exclusively by tid == 0 between barriers
     int irAction = 0; // 0 = DONE (use xP), 1 = NEXT_STEP, 2 = ROLLBACK_AND_DONE (use prevXP)
-    double firstRes = 0.0, firstBerr = 0.0, prevRes = 0.0, prevBerr = 0.0, prevXNorm = 0.0;
+    double firstRes = 0.0, firstBerr = 0.0, prevRes = 0.0, prevBerr = 0.0, prevXNorm = 0.0, prevMaxAbsR = 0.0;
     double finalRes = 0.0, finalBerr = 0.0;
     int32_t acceptedStep = 0;
     int32_t totalRollbacks = 0;
@@ -1690,11 +1690,13 @@ inline int ExecuteSolveAndRefine1Pipelined(const NcsLdlFactorData& f,
                 const double curRes = evalResMetric(gm);
                 const double curBerr = gm.maxBerr;
                 const double curXNorm = gm.maxAbsX;
+                const double curMaxAbsR = gm.maxAbsR;
 
                 if (step == 0) {
                     firstRes = prevRes = finalRes = curRes;
                     firstBerr = prevBerr = finalBerr = curBerr;
                     prevXNorm = curXNorm;
+                    prevMaxAbsR = curMaxAbsR;
                     const bool conv = std::isfinite(curRes) && std::isfinite(curBerr) &&
                                       (curRes <= resTarget) && (curBerr <= berrTarget);
                     irAction = (!conv && maxSteps >= 1) ? 1 : 0;
@@ -1720,6 +1722,10 @@ inline int ExecuteSolveAndRefine1Pipelined(const NcsLdlFactorData& f,
                                 curRes > 0.5 * prevRes && curBerr > 0.5 * prevBerr) {
                                 rollback = true;
                             }
+                            if (prevMaxAbsR > 0.0 && curMaxAbsR > prevMaxAbsR * degradeFactor &&
+                                curBerr > berrTarget) {
+                                rollback = true;
+                            }
                         }
                     }
                     if (rollback) {
@@ -1741,6 +1747,7 @@ inline int ExecuteSolveAndRefine1Pipelined(const NcsLdlFactorData& f,
                         prevRes = curRes;
                         prevBerr = curBerr;
                         prevXNorm = curXNorm;
+                        prevMaxAbsR = curMaxAbsR;
                         irAction = (!conv && !stagnated && step < maxSteps) ? 1 : 0;
                     }
                 }
@@ -1871,7 +1878,27 @@ inline int ExecuteSolveAndRefine(const NcsLdlFactorData& factor,
     std::unique_lock<std::mutex> wsLock;
     Workspace& ws = AcquireWorkspace(wsLock);
 
-    // Preserve original RHS B when sol aliases rhs (in-place execution) and refinement is active
+    // v6.0/v6.1 Fast Path: Unified Subtree-Pipelined Solve + Iterative Refinement for Single-RHS
+    // Safe for in-place sol == rhs with ZERO refSavedRhs copy because Step 0 permutes rhs -> bP
+    // before sol is written at Step 7.
+    const SymbolicPlan& sp = *plan->sym;
+    const auto& botSubtrees = !plan->numaThreadSubtrees.empty() ? plan->numaThreadSubtrees : sp.threadSubtrees;
+    const int64_t matNnz = (runRefine && matrix != nullptr)
+        ? ((matrix->useLongPtr != 0) ? matrix->rowPtr64[nOld] : (int64_t)matrix->rowPtr32[nOld])
+        : 0;
+    if (runRefine && nRhs == 1 && effT > 1 && sp.identityOldToNew && !botSubtrees.empty() &&
+        factor.n >= 16384 && sp.nTopCols > 0 && sp.nTopCols * 3 < factor.n &&
+        matNnz <= (int64_t)factor.n * 64 &&
+        (size_t)sp.nTopCols <= sp.topBufCapDoubles * 2) {
+        auto pcsr = GetOrBuildPermutedSubtreeCsr(*matrix, factor, sp, effT, plan->cpuMap);
+        if (pcsr && pcsr->valid) {
+            return ExecuteSolveAndRefine1Pipelined(factor, *plan, K, *pcsr, rhs, sol,
+                                                   opts, deterministic, verbose, ws,
+                                                   statsOut, perRhsStepsOut);
+        }
+    }
+
+    // Preserve original RHS B when sol aliases rhs (in-place execution) on the general path
     const double* bOrig = rhs;
     if (runRefine && sol == rhs) {
         const size_t totalLen = (size_t)nOld * (size_t)nRhs;
@@ -1889,24 +1916,6 @@ inline int ExecuteSolveAndRefine(const NcsLdlFactorData& factor,
             });
         }
         bOrig = ws.refSavedRhs.data;
-    }
-
-    // v6.0 Fast Path: Unified Subtree-Pipelined Solve + Iterative Refinement for Single-RHS
-    const SymbolicPlan& sp = *plan->sym;
-    const auto& botSubtrees = !plan->numaThreadSubtrees.empty() ? plan->numaThreadSubtrees : sp.threadSubtrees;
-    const int64_t matNnz = (runRefine && matrix != nullptr)
-        ? ((matrix->useLongPtr != 0) ? matrix->rowPtr64[nOld] : (int64_t)matrix->rowPtr32[nOld])
-        : 0;
-    if (runRefine && nRhs == 1 && effT > 1 && sp.identityOldToNew && !botSubtrees.empty() &&
-        factor.n >= 16384 && sp.nTopCols > 0 && sp.nTopCols * 3 < factor.n &&
-        matNnz <= (int64_t)factor.n * 64 &&
-        (size_t)sp.nTopCols <= sp.topBufCapDoubles * 2) {
-        auto pcsr = GetOrBuildPermutedSubtreeCsr(*matrix, factor, sp, effT, plan->cpuMap);
-        if (pcsr && pcsr->valid) {
-            return ExecuteSolveAndRefine1Pipelined(factor, *plan, K, *pcsr, bOrig, sol,
-                                                   opts, deterministic, verbose, ws,
-                                                   statsOut, perRhsStepsOut);
-        }
     }
 
     // Initial LDL^T BackSolve: X^(0) = (L D L^T)^-1 B
@@ -1953,7 +1962,7 @@ inline int ExecuteSolveAndRefine(const NcsLdlFactorData& factor,
     for (int c = 0; c < nRhs; ++c) activeCols[c] = c;
 
     std::vector<ColEvalMetrics> evalM(nRhs);
-    std::vector<double> prevRes(nRhs, 0.0), prevBerr(nRhs, 0.0), prevXNorm(nRhs, 0.0), initXNorm(nRhs, 0.0);
+    std::vector<double> prevRes(nRhs, 0.0), prevBerr(nRhs, 0.0), prevXNorm(nRhs, 0.0), prevMaxAbsR(nRhs, 0.0), initXNorm(nRhs, 0.0);
     std::vector<double> finalRes(nRhs, 0.0), finalBerr(nRhs, 0.0);
     std::vector<int32_t> acceptedSteps(nRhs, 0);
     int32_t totalRollbacks = 0;
@@ -1971,6 +1980,7 @@ inline int ExecuteSolveAndRefine(const NcsLdlFactorData& factor,
         prevRes[c] = finalRes[c] = rm;
         prevBerr[c] = finalBerr[c] = bm;
         prevXNorm[c] = initXNorm[c] = evalM[c].maxAbsX;
+        prevMaxAbsR[c] = evalM[c].maxAbsR;
         if (rm > worstFirstRes) worstFirstRes = rm;
         if (bm > worstFirstBerr) worstFirstBerr = bm;
 
@@ -2039,6 +2049,7 @@ inline int ExecuteSolveAndRefine(const NcsLdlFactorData& factor,
             const double newRes = evalResMetric(evalM[a]);
             const double newBerr = evalM[a].maxBerr;
             const double newXNorm = evalM[a].maxAbsX;
+            const double newMaxAbsR = evalM[a].maxAbsR;
 
             bool rollback = (!std::isfinite(newRes) || !std::isfinite(newBerr));
             if (!rollback) {
@@ -2061,6 +2072,11 @@ inline int ExecuteSolveAndRefine(const NcsLdlFactorData& factor,
                     // (c) Singular nullspace blow-up guard: ||x|| grows >1.5x while neither error improves by 2x
                     if (prevXNorm[c] > 0.0 && newXNorm > 1.5 * prevXNorm[c] &&
                         newRes > 0.5 * prevRes[c] && newBerr > 0.5 * prevBerr[c]) {
+                        rollback = true;
+                    }
+                    // (d) Raw residual explosion guard: catches singular nullspace blow-up where ||x|| grows faster than ||r||
+                    if (prevMaxAbsR[c] > 0.0 && newMaxAbsR > prevMaxAbsR[c] * degradeFactor &&
+                        newBerr > berrTarget) {
                         rollback = true;
                     }
                 }
@@ -2092,6 +2108,7 @@ inline int ExecuteSolveAndRefine(const NcsLdlFactorData& factor,
             prevRes[c] = newRes;
             prevBerr[c] = newBerr;
             prevXNorm[c] = newXNorm;
+            prevMaxAbsR[c] = newMaxAbsR;
 
             if (!converged && !stagnated && step < maxSteps) {
                 const int newPos = (int)nextActive.size();

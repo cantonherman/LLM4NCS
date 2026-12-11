@@ -155,15 +155,13 @@
 
 ## 4. 对 Issue #1 第 5 节与第 6 节的正式回应
 
-### 4.1 回应 Issue #1 §5.1：回代-迭代精化流水线（`ExecuteSolveAndRefine1Pipelined`）的集成边界建议
+### 4.1 回应 Issue #1 §5.1：直接替换 `Solve + Iterative Refinement` 全流程以获取最大收益
 
-非常赞同内部团队的判断。当前集成路径下，`BackSolveRefac.cpp` 仅接管单步三角回代，未触发 `v6.x` 的子树级 Solve+IR 流水重叠（外部验证在 `T=16/32 det=1` 相对 `v5.2 IR` 提速 **+49.7% ~ +99.4%**，相对原生 IR 达 **5.25x ~ 5.86x**，尤其在 `ca2010`/`darcy003`/`mario002`/`ecology1`/`mouse_gene` 上收益高达 **2x ~ 4x**）。建议按风险最小化原则提供**两档解耦集成方案**供双方协商：
+当前集成路径下，`BackSolveRefac.cpp` 仅接管单步三角回代，每轮精化仍跳回原生残差 SpMV 与精化控制，既无法触发 `v6.x` 的零原子缓存驻留 SpMV 与子树级热缓存流水重叠，也压低了端到端加速比。**建议内部直接将整个 `Solve + Refine` 流程替换为 `IterRefine.hpp`（`ExecuteSolveAndRefine`）**：
 
-- **方案 A（当前默认，零适配改动）**：直接以 `v6.1` 替换 `PlatformArch.hpp` / `SimdKernels.hpp` / `SolvePlan.hpp`，`BackSolveRefac.cpp` **0 行修改**，立即获得本次 `v6.1` 纯回代全量收益（8t `0.85x`、16t `0.72x`、32t `0.82x`，以及 `Spielman` 2x–3.7x 与 `cond-mat-2005` 跨槽消除）。
-- **方案 B（最小侵入式 Opt-in 接管单右端项 Solve+IR）**：
-  - 利用 NCSolver 3.7.3 已提供的 `NcsLdlBackSolveContext` 上三角原矩阵视图（`ctx->hasMatrix`、`n/ptr/ids/val`），无需新增任何 ABI 结构体或触碰 `reserved[]`；
-  - 在内部求解器的 `BackSolve` 入口（`nRhs == 1` 且默认精化开启时），增加一个受开关（例如 `NCS_LDL_BACKSOLVE_IMPL=refac_ir`）控制的薄分支，将整个 `Solve + Refine` 循环委托给 `ncs_ext::ExecuteSolveAndRefine`（位于 `src/iter_refine.hpp`），直接返回最终解与精化统计（步数、最终 `berr`、是否回滚），随后跳过原生精化循环；
-  - 多右端项（`nRhs > 1`）或未传原矩阵时自动回落至方案 A，且 `iter_refine.hpp` 已通过 NCSolver 3.7.3 `ctx->hasMatrix` 钩子与强制发散位级回滚（`memcmp == 0`）全套单测，保证数值等价与零回归风险。
+- **触发精化时**：释放单次持久线程池 + 置换空间免中间置换 + 零原子缓存驻留 SpMV + 子树级 `botBwd → Axpy → Local SpMV` 热缓存流水重叠（外部实测 `T=16/32 det=1` 较 `v5.2 IR` 再提速 **+49.7%～+99.4%**，相对原生 IR 达 **5.25x～5.86x**；`cond-mat-2005` 端到端实测较原生提速 **4.1x**）；
+- **跳过精化时零开销**：内置与 NCSolver 一致的 `autoSkipIterRefine` 判据（`numPerturbPivots==0 && perturbMagOption!=11` 自动跳过），零拷贝透传 `ExecuteSolveDispatch`；
+- **开箱即用（`v6.1.1` 已完成全流程接入加固）**：`include/NcsLdlExtRefine.h` 已彻底清除旧版 `reserved[]` 打包函数与 `memset`，`src/iter_refine.hpp` 已补齐奇异零空间原始残差暴涨回滚守卫（`cond-mat-2005` 验证与原生一致回滚）及原地 `sol == rhs` 零拷贝快路径；适配层完整 C++ 接入示例见 `releases/v6.1.1/REPORT.md`。
 
 ### 4.2 回应 Issue #1 §5.2（第 1–4 项性能问题）
 

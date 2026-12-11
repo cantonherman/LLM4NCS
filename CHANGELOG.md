@@ -1,5 +1,16 @@
 # Changelog — NCS External LDL BackSolve & Iterative Refinement Module
 
+## [v6.1.1] - 2026-12-11 (Full-Pipeline Solve+IR Internal Integration Hardening)
+
+### 变更摘要（面向内部直接替换 `Solve + Refine` 全流程的 ABI 清理与奇异回滚加固）
+- `include/NcsLdlExtRefine.h`：彻底移除旧版 `NcsLdlPackRefineContext` / `NcsLdlUnpackRefineContext` / `NcsLdlRefineContextExt`（消除对 NCSolver 3.7.3 `ctx->reserved[3]` 的越界隐患与 `reserved[]` 引用），将 `NcsLdlRefineOptions_Init` 改为纯字段初始化，实现 `include/` + `src/` 全量 **0 `memset`、0 `reserved` 代码引用**。
+- `src/iter_refine.hpp`：
+  - 新增奇异零空间原始残差暴涨回滚守卫（跟踪 `prevMaxAbsR`，当 `curMaxAbsR > prevMaxAbsR * degradeFactor && curBerr > berrTarget` 时强制回滚），解决 `cond-mat-2005` 等结构奇异矩阵因 `||x||` 同步放大拉低归一化指标而漏回滚的问题（实测 `cond-mat-2005` 与原生一致步 1 回滚、`res=1.949e+29`、`detExact=1`）；
+  - 将 `ExecuteSolveAndRefine` 中 `ws.refSavedRhs` 拷贝移至 `ExecuteSolveAndRefine1Pipelined` 之后，原地 `sol == rhs` 流水线路径零额外拷贝。
+- `releases/v6.1.1/REPORT.md` & `releases/v6.1/REPORT.md`：更新对内汇报与 Issue #1 正式回应口径，明确建议内部直接替换 `Solve + Refine` 全流程并提供约 25 行 `BackSolveRefac.cpp` 接入参考代码。
+
+---
+
 ## [v6.1] - 2026-12-11 (Merged from `feat/v6.1-internal-x86-opt`)
 
 ### 变更摘要（响应 GitHub Issue #1 内部 x86 集成反馈：零缺页重分解冷路径、稠密 SIMD 微内核升级与跨 NUMA/满核调度精修）
